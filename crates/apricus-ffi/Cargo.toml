@@ -1,0 +1,17 @@
+[package]
+name = "apricus-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+apricus-core = { path = "../apricus-core" }
+cxx = "1.0"
+
+[build-dependencies]
+cxx-build = "1.0"

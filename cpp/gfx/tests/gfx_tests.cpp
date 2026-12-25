@@ -1,0 +1,133 @@
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+#include "apricus-ffi/src/lib.rs.h"
+#include "apricus/gfx/pixel_buffer.hpp"
+#include "apricus/gfx/png_writer.hpp"
+#include "apricus/gfx/renderer.hpp"
+
+namespace {
+
+using apricus::gfx::PixelBuffer;
+using apricus::gfx::Renderer;
+
+void require(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+void require_pixel(
+    const PixelBuffer& buffer,
+    std::uint32_t x,
+    std::uint32_t y,
+    std::uint8_t red,
+    std::uint8_t green,
+    std::uint8_t blue,
+    std::uint8_t alpha,
+    const char* message) {
+    const std::size_t offset =
+        static_cast<std::size_t>(y) * buffer.stride() + static_cast<std::size_t>(x) * 4;
+    const std::uint8_t* pixel = buffer.data() + offset;
+    const bool matches = pixel[0] == red && pixel[1] == green && pixel[2] == blue
+        && pixel[3] == alpha;
+    if (!matches) {
+        std::string detail = message;
+        detail += " at (" + std::to_string(x) + ", " + std::to_string(y) + ")";
+        throw std::runtime_error(detail);
+    }
+}
+
+apricus_ffi::DisplayCommand make_fill_command() {
+    apricus_ffi::DisplayCommand command{};
+    command.tag = apricus_ffi::DisplayCommandTag::FillRect;
+    command.fill_rect.rect = apricus_ffi::Rect{20.0F, 30.0F, 100.0F, 50.0F};
+    command.fill_rect.color = apricus_ffi::Color{220, 40, 40, 255};
+    return command;
+}
+
+apricus_ffi::DisplayCommand make_border_command() {
+    apricus_ffi::DisplayCommand command{};
+    command.tag = apricus_ffi::DisplayCommandTag::DrawBorder;
+    command.draw_border.rect = apricus_ffi::Rect{20.0F, 30.0F, 100.0F, 50.0F};
+    command.draw_border.color = apricus_ffi::Color{20, 60, 220, 255};
+    command.draw_border.thickness = 5.0F;
+    return command;
+}
+
+void test_stub_render_matches_display_list() {
+    const apricus_ffi::DisplayList display_list = apricus_ffi::render_stub();
+    const Renderer renderer(800, 600);
+    const PixelBuffer pixels = renderer.render(display_list);
+
+    require(pixels.width() == 800, "unexpected buffer width");
+    require(pixels.height() == 600, "unexpected buffer height");
+    require(pixels.size_in_bytes() == 800U * 600U * 4U, "unexpected buffer size");
+
+    require_pixel(pixels, 0, 0, 255, 255, 255, 255, "background pixel");
+    require_pixel(pixels, 99, 100, 255, 255, 255, 255, "pixel left of stub rectangle");
+    require_pixel(pixels, 100, 100, 251, 146, 60, 255, "top-left stub pixel");
+    require_pixel(pixels, 400, 300, 251, 146, 60, 255, "center stub pixel");
+    require_pixel(pixels, 699, 499, 251, 146, 60, 255, "bottom-right stub pixel");
+    require_pixel(pixels, 700, 499, 255, 255, 255, 255, "pixel right of stub rectangle");
+    require_pixel(pixels, 100, 500, 255, 255, 255, 255, "pixel below stub rectangle");
+}
+
+void test_fill_rect_and_inside_border() {
+    apricus_ffi::DisplayList display_list{};
+    display_list.commands.push_back(make_fill_command());
+    display_list.commands.push_back(make_border_command());
+
+    const Renderer renderer(200, 140);
+    const PixelBuffer pixels = renderer.render(display_list);
+
+    require_pixel(pixels, 0, 0, 255, 255, 255, 255, "background outside shapes");
+    require_pixel(pixels, 20, 30, 20, 60, 220, 255, "outer border corner");
+    require_pixel(pixels, 22, 32, 20, 60, 220, 255, "inside border thickness");
+    require_pixel(pixels, 60, 50, 220, 40, 40, 255, "fill rect interior");
+    require_pixel(pixels, 118, 50, 20, 60, 220, 255, "right border edge");
+    require_pixel(pixels, 121, 50, 255, 255, 255, 255, "outside right of border");
+}
+
+void test_png_export_writes_rgba_png() {
+    const apricus_ffi::DisplayList display_list = apricus_ffi::render_stub();
+    const Renderer renderer(64, 64);
+    const PixelBuffer pixels = renderer.render(display_list);
+    const std::filesystem::path output =
+        std::filesystem::temp_directory_path() / "apricus_gfx_tests.png";
+
+    std::string error;
+    require(apricus::gfx::write_png(output, pixels, error), "png writer failed");
+
+    std::array<unsigned char, 8> signature{};
+    std::ifstream file(output, std::ios::binary);
+    file.read(reinterpret_cast<char*>(signature.data()), static_cast<std::streamsize>(signature.size()));
+    const std::array<unsigned char, 8> expected{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    require(file.gcount() == 8 && signature == expected, "invalid png signature");
+    file.close();
+
+    std::error_code remove_error;
+    std::filesystem::remove(output, remove_error);
+}
+
+}
+
+int main() {
+    try {
+        test_stub_render_matches_display_list();
+        test_fill_rect_and_inside_border();
+        test_png_export_writes_rgba_png();
+        std::cout << "apricus_gfx_tests: all tests passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "apricus_gfx_tests: " << error.what() << '\n';
+        return 1;
+    }
+}
