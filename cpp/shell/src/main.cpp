@@ -44,7 +44,7 @@ struct ParseOutcome {
 };
 
 void print_usage(std::ostream& stream) {
-    stream << "Apricus Phase 1 shell\n\n"
+    stream << "Apricus shell\n\n"
            << "Usage:\n"
            << "  apricus --headless <out.png> [--width <px>] [--height <px>]\n"
            << "  apricus --window [--width <px>] [--height <px>]\n\n"
