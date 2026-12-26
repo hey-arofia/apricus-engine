@@ -2,7 +2,7 @@
 
 Apricus Engine is an experimental browser engine written in Rust and C++20. It combines a cache-friendly arena DOM, a WHATWG HTML5 tokenizer and tree builder, a Cairo-based software renderer, and a small SDL2 preview shell behind a `cxx` FFI boundary.
 
-The project is currently at the end of Phase 2: the DOM and HTML parsing stack are implemented and verified against the html5lib test suites, while the rendering pipeline is still driven by a hardcoded display list.
+The DOM and HTML parsing stack are implemented and verified against the html5lib test suites. The rendering pipeline is still driven by a hardcoded display list.
 
 ## Current Capabilities
 
