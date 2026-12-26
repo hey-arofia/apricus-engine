@@ -7,7 +7,8 @@ Thanks for your interest in contributing to Apricus Engine. This document descri
 - Search existing issues before opening a new one.
 - Open an issue to discuss larger changes before starting implementation.
 - Keep pull requests focused on a single change or related group of changes.
-- Report security vulnerabilities privately to the maintainers instead of opening a public issue.
+- Report security vulnerabilities privately to the maintainer(s) instead of opening a public issue.
+Contact maintainer(s) at arofia01@gmail.com
 
 ## Platform Support
 
