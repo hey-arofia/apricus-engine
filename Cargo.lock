@@ -13,12 +13,23 @@ name = "apricus-core"
 version = "0.1.0"
 
 [[package]]
+name = "apricus-dom"
+version = "0.1.0"
+
+[[package]]
 name = "apricus-ffi"
 version = "0.1.0"
 dependencies = [
  "apricus-core",
  "cxx",
  "cxx-build",
+]
+
+[[package]]
+name = "apricus-html"
+version = "0.1.0"
+dependencies = [
+ "apricus-dom",
 ]
 
 [[package]]
