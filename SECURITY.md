@@ -7,7 +7,7 @@ Apricus Engine is pre-1.0 and under active development. Security fixes are made 
 | Version | Supported |
 | --- | --- |
 | Latest commit on the default branch | Yes |
-| 0.1.x releases | Best effort |
+| 0.3.x releases | Best effort |
 
 No long-term support branches are guaranteed while the project is experimental.
 
