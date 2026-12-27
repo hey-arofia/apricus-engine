@@ -1,8 +1,8 @@
 # Apricus Engine
 
-Apricus Engine is an experimental browser engine written in Rust and C++20. It combines a cache-friendly arena DOM, a WHATWG HTML5 tokenizer and tree builder, a Cairo-based software renderer, and a small SDL2 preview shell behind a `cxx` FFI boundary.
+Apricus Engine is an experimental browser engine written in Rust and C++20. It combines a cache-friendly arena DOM, a WHATWG HTML5 tokenizer and tree builder, a CSS parser with selector matching, cascade, and computed styles, a Cairo-based software renderer, and a small SDL2 preview shell behind a `cxx` FFI boundary.
 
-The DOM and HTML parsing stack are implemented and verified against the html5lib test suites. The rendering pipeline is still driven by a hardcoded display list.
+The DOM, HTML parsing, and CSS style computation stacks are implemented and verified against the html5lib test suites and vendored Web Platform Tests fixtures. The rendering pipeline is still driven by a hardcoded display list.
 
 ## Current Capabilities
 
@@ -24,15 +24,40 @@ The DOM and HTML parsing stack are implemented and verified against the html5lib
   - Template contents, foreign content, and SVG/MathML integration points
   - DOCTYPE quirks, limited-quirks, and no-quirks classification
   - Passes the full html5lib tree-construction suite
+- CSS engine (`apricus-css`)
+  - CSS Syntax Level 3 tokenizer and recursive-descent stylesheet and inline-style parser
+  - Custom property token-stream preservation with `var()` substitution, fallbacks, inheritance, and cycle handling
+  - Selector parsing and right-to-left matching with combinators, attribute selectors, logical pseudo-classes, child-indexed pseudo-classes, and state pseudo-classes
+  - Specificity `(a, b, c)`, origin and `!important` cascade ordering, inline styles, and source-order resolution
+  - Ancestor tag and class Bloom filters for fast selector rejection
+  - Parallel declaration matching and computed-style resolution using Rayon
+  - `ComputedStyle` output per `NodeId`, including inherited properties, CSS-wide keywords, and shorthand serialization
+  - Quirks-mode class and ID ASCII case-insensitive matching, hashless hex colors, and unitless lengths on WHATWG-whitelisted properties
+  - Unit tests plus Web Platform Tests harnesses for selectors and quirks-mode behavior
 - Rendering and shell
   - Cairo ARGB32 rasterization to straight RGBA8 pixel buffers
   - PNG output via libpng
   - Resizable SDL2 window with 60 FPS pacing
   - Headless and windowed modes with configurable dimensions
+  - Rendering currently uses a hardcoded stub display list; CSS computed styles are not yet connected to layout or painting
 - Rust/C++ boundary
   - Static Rust library linked into the CMake target
   - C++ bindings generated with `cxx`
   - Display command conversion from idiomatic Rust enums to a C++-friendly tagged representation
+  - Viewport state and hooks exposed through the FFI layer
+
+## Building and Testing
+
+Configure and build with CMake, then run the Rust and C++ test suites:
+
+```sh
+cmake -S . -B build -G Ninja
+cmake --build build
+cargo test --workspace
+ctest --test-dir build --output-on-failure
+```
+
+See `CONTRIBUTING.md` for platform-specific setup on Windows, macOS, and Linux, dependency installation, CLI usage, and testing details.
 
 ## Project Layout
 
@@ -40,8 +65,11 @@ The DOM and HTML parsing stack are implemented and verified against the html5lib
 apricus-engine/
 ├── Cargo.toml
 ├── CMakeLists.txt
+├── CONTRIBUTING.md
+├── SECURITY.md
 ├── crates/
 │   ├── apricus-core/     Core display list and graphics types
+│   ├── apricus-css/      CSS parser, selectors, cascade, computed styles, WPT tests
 │   ├── apricus-dom/      Arena DOM, nodes, attributes, and traversal
 │   ├── apricus-ffi/      cxx bridge and viewport state
 │   └── apricus-html/     HTML5 tokenizer and tree builder
@@ -49,3 +77,13 @@ apricus-engine/
 │   ├── gfx/              Pixel buffers, Cairo renderer, PNG writer
 │   └── shell/            SDL2 window and application entry point
 └── LICENSE
+```
+
+## License
+
+Apricus Engine is licensed under the Mozilla Public License 2.0. See `LICENSE` for the full text.
+
+Vendored third-party test fixtures remain under their original upstream licenses:
+
+- html5lib tokenizer and tree-construction fixtures: `crates/apricus-html/tests/html5lib-tests/LICENSE`
+- Web Platform Tests selector and quirks fixtures: `crates/apricus-css/tests/wpt/LICENSE.md`

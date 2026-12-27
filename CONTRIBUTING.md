@@ -7,8 +7,7 @@ Thanks for your interest in contributing to Apricus Engine. This document descri
 - Search existing issues before opening a new one.
 - Open an issue to discuss larger changes before starting implementation.
 - Keep pull requests focused on a single change or related group of changes.
-- Report security vulnerabilities privately to the maintainer(s) instead of opening a public issue.
-Contact maintainer(s) at arofia01@gmail.com
+- Report security vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md) instead of opening a public issue.
 
 ## Platform Support
 
@@ -164,7 +163,7 @@ On Windows, run:
 ./build/apricus.exe --window --width 800 --height 600
 ```
 
-The current renderer draws a hardcoded stub display list containing a single orange rectangle. Layout, CSS, and script execution are not implemented yet.
+The CSS engine (`apricus-css`) parses stylesheets, matches selectors, and computes styles, but it is not yet connected to layout or rendering. The current renderer draws a hardcoded stub display list containing a single orange rectangle. Layout and script execution are not implemented yet.
 
 ## Tests
 
@@ -196,9 +195,12 @@ export APRICUS_HTML5LIB_TESTS=/path/to/html5lib-tests
 cargo test --workspace
 ```
 
+The CSS tests include unit tests and fixture-backed harnesses for the vendored Web Platform Tests files under `crates/apricus-css/tests/wpt`. They run as part of `cargo test --workspace`; no extra environment variable is required for those fixtures.
+
 ## Project Structure
 
 - `crates/apricus-core`: shared display-list and graphics types
+- `crates/apricus-css`: CSS tokenizer, parser, selectors, cascade, computed styles, and WPT tests
 - `crates/apricus-dom`: arena-backed DOM, node storage, attributes, and traversal
 - `crates/apricus-ffi`: Rust-to-C++ bridge and viewport state
 - `crates/apricus-html`: HTML5 tokenizer and tree builder
@@ -231,6 +233,15 @@ cargo test --workspace
 - Do not modify vendored html5lib fixtures or their license file unless updating the vendored test suite itself. Discuss fixture updates in an issue first.
 - Keep parser behavior independent of any particular test fixture.
 
+### CSS
+
+- Follow CSS Syntax Level 3 and the relevant CSS specifications for parsing, selector matching, and computed values.
+- Preserve custom property token streams and handle CSS-wide keywords consistently across declarations.
+- Keep selector matching right-to-left and retain the ancestor Bloom filter path for combinator matching.
+- Add focused unit tests in `crates/apricus-css/src` and fixture-backed tests in `crates/apricus-css/tests` for behavior changes.
+- Run the CSS unit tests and Web Platform Tests harnesses before submitting CSS changes.
+- Do not modify vendored WPT fixtures or their license file unless updating the vendored test suite itself. Discuss fixture updates in an issue first.
+
 ### C++
 
 - Use C++20 and keep code warning-free with `-Wall -Wextra -Wpedantic`, Apple Clang's equivalent warnings, or the MSVC equivalent.
@@ -254,6 +265,7 @@ cargo test --workspace
 - Run `cargo check --workspace --all-targets` before submitting.
 - Run `cargo test --workspace` and `ctest --test-dir build --output-on-failure`.
 - For parser changes, confirm all html5lib tokenizer and tree-construction fixtures pass.
+- For CSS changes, run the `apricus-css` unit tests and selector and quirks WPT harnesses as part of `cargo test --workspace`.
 - For DOM changes, verify traversal, detaching, reparenting, and removal behavior with stale IDs.
 - For renderer or shell changes, verify both headless PNG output and windowed mode when possible.
 - For cross-platform changes, test on your available platform and mention which platforms were tested in the pull request.
@@ -272,4 +284,4 @@ Please avoid mixing unrelated changes into the same pull request.
 
 By contributing to Apricus Engine, you agree that your contributions will be licensed under the Mozilla Public License 2.0.
 
-Vendored third-party test fixtures remain under their original upstream license. See `crates/apricus-html/tests/html5lib-tests/LICENSE`.
+Vendored third-party test fixtures remain under their original upstream license. See `crates/apricus-html/tests/html5lib-tests/LICENSE` and `crates/apricus-css/tests/wpt/LICENSE.md`.
