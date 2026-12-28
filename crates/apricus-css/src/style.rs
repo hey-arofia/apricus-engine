@@ -17,11 +17,18 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
-const UA_CSS: &str = "head, style, script, title, meta, link { display: none; } html, body, div, p, main, section, article, header, footer, nav, ul, ol, li, h1, h2, h3, h4, h5, h6, table, form, fieldset, blockquote, pre, figure, figcaption, dl, dt, dd, address { display: block; } button, input, select, textarea { display: inline-block; }";
+const UA_CSS: &str = "head, style, script, title, meta, link { display: none; } html, body, div, p, main, section, article, header, footer, nav, ul, ol, li, h1, h2, h3, h4, h5, h6, table, form, fieldset, blockquote, pre, figure, figcaption, dl, dt, dd, address { display: block; } button, input, select, textarea { display: inline-block; } table { display: table; } thead { display: table-header-group; } tbody { display: table-row-group; } tfoot { display: table-footer-group; } tr { display: table-row; } td, th { display: table-cell; } caption { display: table-caption; } col { display: table-column; } colgroup { display: table-column-group; } input[type=\"hidden\" i] { display: none; } input[type=\"radio\" i], input[type=\"checkbox\" i], input[type=\"reset\" i], input[type=\"button\" i], input[type=\"submit\" i], input[type=\"color\" i], input[type=\"search\" i], select, button { box-sizing: border-box; }";
+
+const UA_QUIRKS_CSS: &str = "input:not([type=\"image\" i]), textarea { box-sizing: border-box; }";
 
 fn ua_stylesheet() -> &'static Stylesheet {
     static UA: OnceLock<Stylesheet> = OnceLock::new();
     UA.get_or_init(|| Stylesheet::parse(UA_CSS))
+}
+
+fn ua_quirks_stylesheet() -> &'static Stylesheet {
+    static UA_QUIRKS: OnceLock<Stylesheet> = OnceLock::new();
+    UA_QUIRKS.get_or_init(|| Stylesheet::parse(UA_QUIRKS_CSS))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +130,15 @@ impl StyleResolver {
                 &mut order,
                 &mut rules,
             );
+            if document.quirks_mode == QuirksMode::Quirks {
+                collect_sheet_rules(
+                    ua_quirks_stylesheet(),
+                    Origin::UserAgent,
+                    &self.media,
+                    &mut order,
+                    &mut rules,
+                );
+            }
         }
         for sheet in &self.user_sheets {
             collect_sheet_rules(sheet, Origin::User, &self.media, &mut order, &mut rules);

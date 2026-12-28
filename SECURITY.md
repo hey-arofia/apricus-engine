@@ -7,7 +7,7 @@ Apricus Engine is pre-1.0 and under active development. Security fixes are made 
 | Version | Supported |
 | --- | --- |
 | Latest commit on the default branch | Yes |
-| 0.3.x releases | Best effort |
+| 0.4.x releases | Best effort |
 
 No long-term support branches are guaranteed while the project is experimental.
 
@@ -36,7 +36,7 @@ The maintainer will acknowledge the report and follow up by email. Valid reports
 Security reports are especially relevant for:
 
 - Memory safety or undefined behavior in the C++ renderer, shell, pixel buffer, or PNG handling
-- Panics, crashes, hangs, or unbounded resource use when parsing untrusted HTML or CSS
+- Panics, crashes, hangs, or unbounded resource use during HTML parsing, CSS parsing, selector matching, style computation, or layout computation on untrusted input
 - FFI boundary issues in `apricus-ffi`
 - Path handling or output issues in the shell and PNG writer
 

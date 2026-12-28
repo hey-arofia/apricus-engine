@@ -1,8 +1,8 @@
-# Apricus Engine v0.3.0
+# Apricus Engine v0.4.0
 
-Apricus Engine is an experimental browser engine written in Rust and C++20. It combines a cache-friendly arena DOM, a WHATWG HTML5 tokenizer and tree builder, a CSS parser with selector matching, cascade, and computed styles, a Cairo-based software renderer, and a small SDL2 preview shell behind a `cxx` FFI boundary.
+Apricus Engine is an experimental browser engine written in Rust and C++20. It combines a cache-friendly arena DOM, a WHATWG HTML5 tokenizer and tree builder, a CSS parser with selector matching, cascade, and computed styles, a layout engine with formatting trees and box model geometry, a Cairo-based software renderer, and a small SDL2 preview shell behind a `cxx` FFI boundary.
 
-The DOM, HTML parsing, and CSS style computation stacks are implemented and verified against the html5lib test suites and vendored Web Platform Tests fixtures. The rendering pipeline is still driven by a hardcoded display list.
+The DOM, HTML parsing, CSS style computation, and layout engine stacks are implemented and verified against the html5lib test suites and vendored Web Platform Tests fixtures alongside focused layout tests. The rendering pipeline is still driven by a hardcoded display list and is not yet connected to layout.
 
 ## Current Capabilities
 
@@ -33,13 +33,25 @@ The DOM, HTML parsing, and CSS style computation stacks are implemented and veri
   - Parallel declaration matching and computed-style resolution using Rayon
   - `ComputedStyle` output per `NodeId`, including inherited properties, CSS-wide keywords, and shorthand serialization
   - Quirks-mode class and ID ASCII case-insensitive matching, hashless hex colors, and unitless lengths on WHATWG-whitelisted properties
+  - User-agent defaults for block structure, table formatting displays, hidden inputs, and standards/quirks form-control box sizing
   - Unit tests plus Web Platform Tests harnesses for selectors and quirks-mode behavior
+- Layout engine (`apricus-layout`)
+  - Layout tree construction from computed styles with `BlockNode`, `InlineNode`, `AnonymousBlock`, and `TableWrapper` boxes
+  - `display: none` omission, `display: contents` flattening, and anonymous block grouping for inline runs between block-level siblings
+  - Box model geometry for content, padding, border, and margin boxes with `content-box` and `border-box` sizing
+  - Percentage padding and margin resolution, min/max constraints, and resolved auto margins
+  - Adjacent-sibling and parent-child margin collapsing, including negative margins and collapse-through empty blocks
+  - Inline and inline-block flow with shrink-to-fit sizing, line wrapping across inline items, and estimated text metrics
+  - Quirks-mode percentage-height resolution through auto-height ancestors to the nearest definite block container or viewport, with absolute-positioned and table boundaries
+  - Quirks-mode table-cell height box sizing and standards/quirks form-control box sizing rules
+  - Integration helpers that compute styles and layout trees from HTML documents or existing computed style maps
+  - Focused tests for nested geometry, box sizing, margin collapsing, auto margins, formatting trees, inline layout, min/max constraints, and quirks behavior
 - Rendering and shell
   - Cairo ARGB32 rasterization to straight RGBA8 pixel buffers
   - PNG output via libpng
   - Resizable SDL2 window with 60 FPS pacing
   - Headless and windowed modes with configurable dimensions
-  - Rendering currently uses a hardcoded stub display list; CSS computed styles are not yet connected to layout or painting
+  - Rendering currently uses a hardcoded stub display list; layout is not yet connected to painting or the FFI shell
 - Rust/C++ boundary
   - Static Rust library linked into the CMake target
   - C++ bindings generated with `cxx`
@@ -53,6 +65,7 @@ Configure and build with CMake, then run the Rust and C++ test suites:
 ```sh
 cmake -S . -B build -G Ninja
 cmake --build build
+cargo check --workspace --all-targets
 cargo test --workspace
 ctest --test-dir build --output-on-failure
 ```
@@ -69,10 +82,11 @@ apricus-engine/
 ├── SECURITY.md
 ├── crates/
 │   ├── apricus-core/     Core display list and graphics types
-│   ├── apricus-css/      CSS parser, selectors, cascade, computed styles, WPT tests
+│   ├── apricus-css/      CSS parser, selectors, cascade, computed styles, UA defaults, WPT tests
 │   ├── apricus-dom/      Arena DOM, nodes, attributes, and traversal
 │   ├── apricus-ffi/      cxx bridge and viewport state
-│   └── apricus-html/     HTML5 tokenizer and tree builder
+│   ├── apricus-html/     HTML5 tokenizer and tree builder
+│   └── apricus-layout/   Layout tree construction, box model, block and inline layout, margin collapsing, quirks layout
 ├── cpp/
 │   ├── gfx/              Pixel buffers, Cairo renderer, PNG writer
 │   └── shell/            SDL2 window and application entry point

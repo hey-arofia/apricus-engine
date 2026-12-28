@@ -1,0 +1,14 @@
+[package]
+name = "apricus-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+apricus-css = { path = "../apricus-css" }
+apricus-dom = { path = "../apricus-dom" }
+
+[dev-dependencies]
+apricus-html = { path = "../apricus-html" }

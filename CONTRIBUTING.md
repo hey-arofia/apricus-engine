@@ -163,7 +163,7 @@ On Windows, run:
 ./build/apricus.exe --window --width 800 --height 600
 ```
 
-The CSS engine (`apricus-css`) parses stylesheets, matches selectors, and computes styles, but it is not yet connected to layout or rendering. The current renderer draws a hardcoded stub display list containing a single orange rectangle. Layout and script execution are not implemented yet.
+The CSS engine (`apricus-css`) parses stylesheets, matches selectors, and computes styles, and the layout engine (`apricus-layout`) builds layout trees and box model geometry from those styles. Neither is yet connected to the renderer or FFI shell. The current renderer draws a hardcoded stub display list containing a single orange rectangle. Script execution is not implemented yet.
 
 ## Tests
 
@@ -195,15 +195,16 @@ export APRICUS_HTML5LIB_TESTS=/path/to/html5lib-tests
 cargo test --workspace
 ```
 
-The CSS tests include unit tests and fixture-backed harnesses for the vendored Web Platform Tests files under `crates/apricus-css/tests/wpt`. They run as part of `cargo test --workspace`; no extra environment variable is required for those fixtures.
+The CSS tests include unit tests and fixture-backed harnesses for the vendored Web Platform Tests files under `crates/apricus-css/tests/wpt`. The layout tests in `crates/apricus-layout/tests` parse HTML documents, compute styles, and verify formatting trees, box model geometry, margin collapsing, auto margins, sizing modes, and quirks behavior. They run as part of `cargo test --workspace`; no extra environment variable is required for those fixtures.
 
 ## Project Structure
 
 - `crates/apricus-core`: shared display-list and graphics types
-- `crates/apricus-css`: CSS tokenizer, parser, selectors, cascade, computed styles, and WPT tests
+- `crates/apricus-css`: CSS tokenizer, parser, selectors, cascade, computed styles, user-agent defaults, and WPT tests
 - `crates/apricus-dom`: arena-backed DOM, node storage, attributes, and traversal
 - `crates/apricus-ffi`: Rust-to-C++ bridge and viewport state
 - `crates/apricus-html`: HTML5 tokenizer and tree builder
+- `crates/apricus-layout`: layout tree construction, box model geometry, block and inline layout, margin collapsing, auto margins, min/max constraints, and quirks layout behavior
 - `cpp/gfx`: Cairo renderer, pixel buffers, and PNG writer
 - `cpp/shell`: SDL2 window shell and application entry point
 
@@ -238,9 +239,21 @@ The CSS tests include unit tests and fixture-backed harnesses for the vendored W
 - Follow CSS Syntax Level 3 and the relevant CSS specifications for parsing, selector matching, and computed values.
 - Preserve custom property token streams and handle CSS-wide keywords consistently across declarations.
 - Keep selector matching right-to-left and retain the ancestor Bloom filter path for combinator matching.
+- Keep user-agent defaults for HTML block structure, table formatting displays, hidden inputs, and form-control box sizing in the user-agent stylesheet, with quirks-only form-control rules gated on document quirks mode.
 - Add focused unit tests in `crates/apricus-css/src` and fixture-backed tests in `crates/apricus-css/tests` for behavior changes.
 - Run the CSS unit tests and Web Platform Tests harnesses before submitting CSS changes.
 - Do not modify vendored WPT fixtures or their license file unless updating the vendored test suite itself. Discuss fixture updates in an issue first.
+
+### Layout
+
+- Keep layout driven by `ComputedStyle` values from `apricus-css` and DOM structure from `apricus-dom`.
+- Preserve the `BlockNode`, `InlineNode`, `AnonymousBlock`, and `TableWrapper` box variants, including `display: none` omission, `display: contents` flattening, and anonymous block grouping for inline runs.
+- Keep content, padding, border, and margin box geometry consistent across nested blocks, inline boxes, and translated descendants.
+- Preserve `content-box` and `border-box` sizing, percentage padding and margin resolution, min/max constraints, and auto-margin resolution.
+- Cover adjacent-sibling and parent-child margin collapsing, negative margins, and collapse-through empty blocks with focused tests.
+- Cover quirks-mode percentage-height resolution, absolute-positioned and table boundaries, table-cell height box sizing, and form-control box sizing rules with focused tests.
+- Keep geometry helpers small and keep text measurement isolated so a real font backend can replace the estimate later.
+- Add focused tests in `crates/apricus-layout/tests` for layout behavior changes.
 
 ### C++
 
@@ -266,6 +279,7 @@ The CSS tests include unit tests and fixture-backed harnesses for the vendored W
 - Run `cargo test --workspace` and `ctest --test-dir build --output-on-failure`.
 - For parser changes, confirm all html5lib tokenizer and tree-construction fixtures pass.
 - For CSS changes, run the `apricus-css` unit tests and selector and quirks WPT harnesses as part of `cargo test --workspace`.
+- For layout changes, verify formatting tree construction, nested content/padding/border/margin geometry, margin collapsing, box-sizing, auto margins, inline layout, min/max constraints, and quirks-mode behavior with `cargo test -p apricus-layout`.
 - For DOM changes, verify traversal, detaching, reparenting, and removal behavior with stale IDs.
 - For renderer or shell changes, verify both headless PNG output and windowed mode when possible.
 - For cross-platform changes, test on your available platform and mention which platforms were tested in the pull request.
