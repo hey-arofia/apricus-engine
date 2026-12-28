@@ -52,9 +52,7 @@ pub fn dump_tree(document: &Document) -> String {
                         )
                     })
                     .collect();
-                attributes.sort_by(|left, right| {
-                    left.0.encode_utf16().cmp(right.0.encode_utf16())
-                });
+                attributes.sort_by(|left, right| left.0.encode_utf16().cmp(right.0.encode_utf16()));
                 for (name, value) in attributes {
                     push_line(
                         &mut output,
@@ -160,14 +158,33 @@ mod tests {
             "public".into(),
             "system".into(),
         ));
+        let public_only_doctype = document.create_doctype(Doctype::new(
+            Some("pub".into()),
+            "public".into(),
+            String::new(),
+        ));
+        let system_only_doctype = document.create_doctype(Doctype::new(
+            Some("sys".into()),
+            String::new(),
+            "system".into(),
+        ));
         let svg = document.create_element("svg", Namespace::Svg);
         let math = document.create_element("math", Namespace::MathMl);
         let comment = document.create_comment("remark");
         let instruction = document.create_processing_instruction("target", "data");
-        let id = document.intern("href");
-        let xlink = Attribute::with_namespace(id, Namespace::XLink, "url".into());
-        document.element_mut(svg).unwrap().attributes.push(xlink);
+        let xlink =
+            Attribute::with_namespace(document.intern("href"), Namespace::XLink, "url".into());
+        let xml = Attribute::with_namespace(document.intern("lang"), Namespace::Xml, "en".into());
+        let xmlns =
+            Attribute::with_namespace(document.intern("space"), Namespace::Xmlns, "urn".into());
+        document
+            .element_mut(svg)
+            .unwrap()
+            .attributes
+            .extend([xlink, xml, xmlns]);
         document.append_child(document.root(), doctype);
+        document.append_child(document.root(), public_only_doctype);
+        document.append_child(document.root(), system_only_doctype);
         document.append_child(document.root(), public_doctype);
         document.append_child(document.root(), svg);
         document.append_child(document.root(), math);
@@ -179,9 +196,13 @@ mod tests {
             concat!(
                 "quirks-mode: no-quirks\n",
                 "| <!DOCTYPE html>\n",
+                "| <!DOCTYPE pub \"public\" \"\">\n",
+                "| <!DOCTYPE sys \"\" \"system\">\n",
                 "| <!DOCTYPE svg \"public\" \"system\">\n",
                 "| <svg svg>\n",
                 "|   xlink href=\"url\"\n",
+                "|   xml lang=\"en\"\n",
+                "|   xmlns space=\"urn\"\n",
                 "| <math math>\n",
                 "| <!-- remark -->\n",
                 "| <?target data?>"

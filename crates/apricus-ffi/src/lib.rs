@@ -68,6 +68,7 @@ mod ffi {
         type ViewportState;
 
         fn render_stub() -> DisplayList;
+        fn dump_dom(html: &str) -> String;
         fn new_viewport_state(width: u32, height: u32) -> Box<ViewportState>;
         fn on_resize(&mut self, width: u32, height: u32);
         fn on_scroll(&mut self, delta_x: f32, delta_y: f32);
@@ -203,6 +204,11 @@ pub fn render_stub() -> DisplayList {
     convert_display_list(apricus_core::render_stub())
 }
 
+pub fn dump_dom(html: &str) -> String {
+    let document = apricus_html::parse_document(html, false);
+    apricus_dom::dump_tree(&document)
+}
+
 pub fn new_viewport_state(width: u32, height: u32) -> Box<ViewportState> {
     Box::new(ViewportState::new(width, height))
 }
@@ -280,5 +286,17 @@ mod tests {
         assert_eq!(viewport.height(), 768);
         assert_eq!(viewport.scroll_x(), 0.0);
         assert_eq!(viewport.scroll_y(), 32.5);
+    }
+
+    #[test]
+    fn dumps_html_with_no_quirks_and_quirks_modes() {
+        assert_eq!(
+            dump_dom("<!doctype html><p>x"),
+            "quirks-mode: no-quirks\n| <!DOCTYPE html>\n| <html>\n|   <head>\n|   <body>\n|     <p>\n|       \"x\""
+        );
+        assert_eq!(
+            dump_dom("<p>x"),
+            "quirks-mode: quirks\n| <html>\n|   <head>\n|   <body>\n|     <p>\n|       \"x\""
+        );
     }
 }
