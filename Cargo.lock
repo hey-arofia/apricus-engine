@@ -30,6 +30,8 @@ name = "apricus-ffi"
 version = "0.4.0"
 dependencies = [
  "apricus-core",
+ "apricus-dom",
+ "apricus-html",
  "cxx",
  "cxx-build",
 ]

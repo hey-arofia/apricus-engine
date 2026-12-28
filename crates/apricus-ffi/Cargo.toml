@@ -11,6 +11,8 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 apricus-core = { path = "../apricus-core" }
+apricus-dom = { path = "../apricus-dom" }
+apricus-html = { path = "../apricus-html" }
 cxx = "1.0"
 
 [build-dependencies]
