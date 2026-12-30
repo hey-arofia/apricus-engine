@@ -41,11 +41,18 @@ The DOM, HTML parsing, CSS style computation, and layout engine stacks are imple
   - Box model geometry for content, padding, border, and margin boxes with `content-box` and `border-box` sizing
   - Percentage padding and margin resolution, min/max constraints, and resolved auto margins
   - Adjacent-sibling and parent-child margin collapsing, including negative margins and collapse-through empty blocks
-  - Inline and inline-block flow with shrink-to-fit sizing, line wrapping across inline items, and estimated text metrics
+  - Text shaping and metrics through `rustybuzz` and `ttf-parser`, including kerning, ligatures, letter spacing, and word spacing
+  - Deterministic face selection from `font-family`, `font-size`, `font-weight`, and `font-style`, with family-list, generic-family, and per-character fallback plus an approximate fallback when no fonts are available
+  - White-space collapsing and preservation for `normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line`, and `break-spaces`, with `unicode-linebreak` UAX #14 break opportunities and forced line breaks
+  - Inline formatting contexts mixing text, nested inline boxes, inline-blocks, and line breaks, with split inline fragments that retain left/right borders, padding, and margins across wrapped lines
+  - `text-align` handling for `start`, `end`, `left`, `right`, `center`, and `justify` on wrapped lines
+  - `vertical-align` handling for `baseline`, `middle`, `top`, `bottom`, `text-top`, `text-bottom`, `sub`, `super`, lengths, and percentages
+  - Shrink-to-fit inline-block sizing, nested inline geometry translation, and text/atomic fragment glyph placement
+  - The WHATWG empty-inline `line-height` quirk in quirks and limited-quirks modes when an inline has no content and zero used horizontal margins, borders, and padding
   - Quirks-mode percentage-height resolution through auto-height ancestors to the nearest definite block container or viewport, with absolute-positioned and table boundaries
   - Quirks-mode table-cell height box sizing and standards/quirks form-control box sizing rules
-  - Integration helpers that compute styles and layout trees from HTML documents or existing computed style maps
-  - Focused tests for nested geometry, box sizing, margin collapsing, auto margins, formatting trees, inline layout, min/max constraints, and quirks behavior
+  - Integration helpers that compute styles and layout trees from HTML documents or existing computed style maps, including `*_with_fonts` variants for deterministic font databases
+  - Focused tests for nested geometry, box sizing, margin collapsing, auto margins, formatting trees, shaping and font fallback, inline layout and fragment splitting, alignment, min/max constraints, and quirks behavior
 - Rendering and shell
   - Cairo ARGB32 rasterization to straight RGBA8 pixel buffers
   - PNG output via libpng
@@ -101,3 +108,4 @@ Vendored third-party test fixtures remain under their original upstream licenses
 
 - html5lib tokenizer and tree-construction fixtures: `crates/apricus-html/tests/html5lib-tests/LICENSE`
 - Web Platform Tests selector and quirks fixtures: `crates/apricus-css/tests/wpt/LICENSE.md`
+- Deterministic layout shaping fixtures: `crates/apricus-layout/tests/fixtures/ApricusTest-*.ttf`

@@ -9,6 +9,9 @@ publish = false
 [dependencies]
 apricus-css = { path = "../apricus-css" }
 apricus-dom = { path = "../apricus-dom" }
+rustybuzz = "0.20.1"
+ttf-parser = "0.25"
+unicode-linebreak = "0.1.5"
 
 [dev-dependencies]
 apricus-html = { path = "../apricus-html" }
