@@ -33,7 +33,7 @@ The DOM, HTML parsing, CSS style computation, layout engine, and software render
   - Parallel declaration matching and computed-style resolution using Rayon
   - `ComputedStyle` output per `NodeId`, including inherited properties, CSS-wide keywords, and shorthand serialization
   - Quirks-mode class and ID ASCII case-insensitive matching, hashless hex colors, and unitless lengths on WHATWG-whitelisted properties
-  - User-agent defaults for block structure, table formatting displays, hidden inputs, and standards/quirks form-control box sizing
+  - User-agent defaults for block structure, table formatting displays, hidden inputs, standards/quirks form-control box sizing, body spacing, heading sizes, emphasis, paragraph/list margins, and monospace code
   - Unit tests plus Web Platform Tests harnesses for selectors and quirks-mode behavior
 - Layout engine (`apricus-layout`)
   - Layout tree construction from computed styles with `BlockNode`, `InlineNode`, `AnonymousBlock`, and `TableWrapper` boxes
