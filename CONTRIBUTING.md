@@ -195,7 +195,7 @@ export APRICUS_HTML5LIB_TESTS=/path/to/html5lib-tests
 cargo test --workspace
 ```
 
-The CSS tests include unit tests and fixture-backed harnesses for the vendored Web Platform Tests files under `crates/apricus-css/tests/wpt`. The layout tests in `crates/apricus-layout/tests` parse HTML documents, compute styles, and verify formatting trees, box model geometry, margin collapsing, auto margins, sizing modes, and quirks behavior. They run as part of `cargo test --workspace`; no extra environment variable is required for those fixtures.
+The CSS tests include unit tests and fixture-backed harnesses for the vendored Web Platform Tests files under `crates/apricus-css/tests/wpt`. The layout tests in `crates/apricus-layout/tests` parse HTML documents, compute styles, and verify formatting trees, box model geometry, margin collapsing, auto margins, sizing modes, inline formatting, shaping and font fallback, alignment, and quirks behavior. The shaping and inline tests use the deterministic `ApricusTest-Regular.ttf`, `ApricusTest-Bold.ttf`, `ApricusTest-Italic.ttf`, and `ApricusTest-Subset.ttf` fixtures under `crates/apricus-layout/tests/fixtures` together with `compute_layout_with_fonts` or `layout_document_with_fonts` so they do not depend on system fonts. They run as part of `cargo test --workspace`; no extra environment variable is required for those fixtures.
 
 ## Project Structure
 
@@ -204,7 +204,7 @@ The CSS tests include unit tests and fixture-backed harnesses for the vendored W
 - `crates/apricus-dom`: arena-backed DOM, node storage, attributes, and traversal
 - `crates/apricus-ffi`: Rust-to-C++ bridge and viewport state
 - `crates/apricus-html`: HTML5 tokenizer and tree builder
-- `crates/apricus-layout`: layout tree construction, box model geometry, block and inline layout, margin collapsing, auto margins, min/max constraints, and quirks layout behavior
+- `crates/apricus-layout`: layout tree construction, box model geometry, text shaping and font fallback, inline formatting contexts, block layout, margin collapsing, auto margins, min/max constraints, and quirks layout behavior
 - `cpp/gfx`: Cairo renderer, pixel buffers, and PNG writer
 - `cpp/shell`: SDL2 window shell and application entry point
 
@@ -252,7 +252,10 @@ The CSS tests include unit tests and fixture-backed harnesses for the vendored W
 - Preserve `content-box` and `border-box` sizing, percentage padding and margin resolution, min/max constraints, and auto-margin resolution.
 - Cover adjacent-sibling and parent-child margin collapsing, negative margins, and collapse-through empty blocks with focused tests.
 - Cover quirks-mode percentage-height resolution, absolute-positioned and table boundaries, table-cell height box sizing, and form-control box sizing rules with focused tests.
-- Keep geometry helpers small and keep text measurement isolated so a real font backend can replace the estimate later.
+- Keep text shaping and metrics behind `FontDatabase` so face selection, shaping, fallback, and spacing behavior remain consistent across block and inline layout.
+- Keep inline layout split into style resolution, flattening/whitespace/break preprocessing, and line wrapping and commit logic; preserve fragment edge geometry and baseline handling when extending it.
+- Cover `white-space` collapsing and preservation, UAX #14 breaks, nested inline and inline-block layout, split fragments, `text-align`, `vertical-align`, and the quirks/limited-quirks empty-inline line-height quirk with focused tests.
+- Use the deterministic `ApricusTest-*.ttf` fixtures and the `*_with_fonts` layout APIs in tests rather than depending on system fonts.
 - Add focused tests in `crates/apricus-layout/tests` for layout behavior changes.
 
 ### C++

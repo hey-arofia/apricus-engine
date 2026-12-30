@@ -184,6 +184,7 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "cursor"
             | "direction"
             | "text-align"
+            | "white-space"
             | "border-spacing"
             | "border-collapse"
             | "list-style-type"

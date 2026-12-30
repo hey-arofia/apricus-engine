@@ -531,7 +531,7 @@ pub fn parse_distance(
             "none" => Some(Distance::None),
             _ => None,
         },
-        TokenKind::Number(number) if quirks && allow_quirky => {
+        TokenKind::Number(number) if number.value == 0.0 || (quirks && allow_quirky) => {
             Some(Distance::Length(Length::px(number.value)))
         }
         TokenKind::Percentage(number) if allow_percent => Some(Distance::Percent(number.value)),

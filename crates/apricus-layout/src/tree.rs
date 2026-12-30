@@ -1,4 +1,5 @@
-use crate::geometry::{BoxGeometry, Edges};
+use crate::font::ShapedGlyph;
+use crate::geometry::{BoxGeometry, Edges, Rect};
 use apricus_css::computed::ComputedStyle;
 use apricus_css::style::ComputedStyleMap;
 use apricus_css::value::ViewportSize;
@@ -130,6 +131,24 @@ impl Display {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct InlineFragment {
+    pub line: usize,
+    pub geometry: BoxGeometry,
+    pub start: bool,
+    pub end: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextFragment {
+    pub line: usize,
+    pub rect: Rect,
+    pub baseline: f64,
+    pub ascent: f64,
+    pub descent: f64,
+    pub glyphs: Vec<ShapedGlyph>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoxNode {
     pub node: Option<NodeId>,
@@ -141,6 +160,10 @@ pub struct BoxNode {
     pub used_margins: Edges,
     pub used_borders: Edges,
     pub used_paddings: Edges,
+    pub fragments: Vec<InlineFragment>,
+    pub text_fragments: Vec<TextFragment>,
+    pub is_line_break: bool,
+    pub baseline: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -257,9 +280,32 @@ impl LayoutBox {
     pub fn translate(&mut self, dx: f64, dy: f64) {
         let node = self.box_node_mut();
         node.geometry.translate(dx, dy);
+        for fragment in &mut node.fragments {
+            fragment.geometry.translate(dx, dy);
+        }
+        for fragment in &mut node.text_fragments {
+            fragment.rect.translate(dx, dy);
+            fragment.baseline += dy;
+            for glyph in &mut fragment.glyphs {
+                glyph.x += dx;
+                glyph.y += dy;
+            }
+        }
         for child in &mut node.children {
             child.translate(dx, dy);
         }
+    }
+
+    pub fn fragments(&self) -> &[InlineFragment] {
+        &self.box_node().fragments
+    }
+
+    pub fn text_fragments(&self) -> &[TextFragment] {
+        &self.box_node().text_fragments
+    }
+
+    pub fn is_line_break(&self) -> bool {
+        self.box_node().is_line_break
     }
 }
 
@@ -391,7 +437,7 @@ fn append_dom_node(
             output.extend(build_element_boxes(document, styles, node));
         }
         Some(NodeKind::Text(text)) => {
-            if text.trim().is_empty() {
+            if text.is_empty() {
                 return;
             }
             let style = text_style(parent_style);
@@ -405,6 +451,10 @@ fn append_dom_node(
                 used_margins: Edges::default(),
                 used_borders: Edges::default(),
                 used_paddings: Edges::default(),
+                fragments: Vec::new(),
+                text_fragments: Vec::new(),
+                is_line_break: false,
+                baseline: None,
             };
             output.push(LayoutBox::InlineNode(box_node));
         }
@@ -442,14 +492,13 @@ fn build_element_boxes(
     } else {
         BoxKind::Block
     };
-    vec![make_layout_box(
-        Some(node),
-        style,
-        display,
-        None,
-        children,
-        kind,
-    )]
+    let is_line_break = document.element(node).is_some_and(|element| {
+        element.namespace == apricus_dom::Namespace::Html
+            && document.resolve(element.name).eq_ignore_ascii_case("br")
+    });
+    let mut layout_box = make_layout_box(Some(node), style, display, None, children, kind);
+    layout_box.box_node_mut().is_line_break = is_line_break;
+    vec![layout_box]
 }
 
 enum BoxKind {
@@ -477,6 +526,10 @@ fn make_layout_box(
         used_margins: Edges::default(),
         used_borders: Edges::default(),
         used_paddings: Edges::default(),
+        fragments: Vec::new(),
+        text_fragments: Vec::new(),
+        is_line_break: false,
+        baseline: None,
     };
     match kind {
         BoxKind::Block => LayoutBox::BlockNode(box_node),
@@ -509,6 +562,10 @@ fn flush_anonymous(output: &mut Vec<LayoutBox>, run: &mut Vec<LayoutBox>, style:
     if run.is_empty() {
         return;
     }
+    if run.iter().all(box_is_collapsible_whitespace) {
+        run.clear();
+        return;
+    }
     let children = std::mem::take(run);
     output.push(make_layout_box(
         None,
@@ -518,6 +575,15 @@ fn flush_anonymous(output: &mut Vec<LayoutBox>, run: &mut Vec<LayoutBox>, style:
         children,
         BoxKind::Anonymous,
     ));
+}
+
+fn box_is_collapsible_whitespace(layout: &LayoutBox) -> bool {
+    let node = layout.box_node();
+    if let Some(text) = &node.text {
+        return text.chars().all(char::is_whitespace);
+    }
+    matches!(layout, LayoutBox::InlineNode(_))
+        && node.children.iter().all(box_is_collapsible_whitespace)
 }
 
 fn text_style(parent: &ComputedStyle) -> ComputedStyle {

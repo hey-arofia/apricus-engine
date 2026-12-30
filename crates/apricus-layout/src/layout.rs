@@ -1,11 +1,29 @@
+use crate::font::FontDatabase;
 use crate::geometry::{BoxGeometry, BoxSizing, Edges, Rect};
+use crate::inline::layout_inline_context;
 use crate::tree::{build_structure, BoxNode, Display, LayoutBox, LayoutTree};
 use apricus_css::computed::ComputedStyle;
 use apricus_css::style::{ComputedStyleMap, StyleResolver};
 use apricus_css::value::ViewportSize;
 use apricus_dom::{Document, QuirksMode};
+use std::sync::OnceLock;
 
 const EPSILON: f64 = 1e-9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayoutFlags {
+    pub quirks: bool,
+    pub line_height_quirk: bool,
+}
+
+impl LayoutFlags {
+    pub fn from_mode(mode: QuirksMode) -> Self {
+        Self {
+            quirks: mode == QuirksMode::Quirks,
+            line_height_quirk: matches!(mode, QuirksMode::Quirks | QuirksMode::LimitedQuirks),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayoutOptions {
@@ -21,10 +39,10 @@ impl Default for LayoutOptions {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ContainingBlock {
-    width: f64,
-    height: Option<f64>,
-    quirky_height: Option<f64>,
+pub(crate) struct ContainingBlock {
+    pub width: f64,
+    pub height: Option<f64>,
+    pub quirky_height: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +54,7 @@ struct LayoutMetrics {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum LengthValue {
+pub(crate) enum LengthValue {
     Auto,
     None,
     Px(f64),
@@ -50,9 +68,11 @@ struct FlowResult {
     all_through: bool,
 }
 
-struct InlineMetrics {
-    outer_width: f64,
-    outer_height: f64,
+pub(crate) struct InlineMetrics;
+
+fn default_fonts() -> &'static FontDatabase {
+    static FONTS: OnceLock<FontDatabase> = OnceLock::new();
+    FONTS.get_or_init(FontDatabase::system)
 }
 
 pub fn compute_layout(
@@ -60,8 +80,17 @@ pub fn compute_layout(
     styles: &ComputedStyleMap,
     viewport: ViewportSize,
 ) -> LayoutTree {
+    compute_layout_with_fonts(document, styles, viewport, default_fonts())
+}
+
+pub fn compute_layout_with_fonts(
+    document: &Document,
+    styles: &ComputedStyleMap,
+    viewport: ViewportSize,
+    fonts: &FontDatabase,
+) -> LayoutTree {
     let mut tree = build_structure(document, styles, viewport);
-    layout_tree(&mut tree);
+    layout_tree(&mut tree, fonts);
     tree
 }
 
@@ -78,20 +107,28 @@ pub fn layout_document(document: &Document) -> LayoutTree {
 }
 
 pub fn layout_document_with_viewport(document: &Document, viewport: ViewportSize) -> LayoutTree {
+    layout_document_with_fonts(document, viewport, default_fonts())
+}
+
+pub fn layout_document_with_fonts(
+    document: &Document,
+    viewport: ViewportSize,
+    fonts: &FontDatabase,
+) -> LayoutTree {
     let mut resolver = StyleResolver::new();
     resolver.viewport = viewport;
     resolver.media.width = viewport.width;
     resolver.media.height = viewport.height;
     let styles = resolver.resolve(document);
-    compute_layout(document, &styles, viewport)
+    compute_layout_with_fonts(document, &styles, viewport, fonts)
 }
 
 pub fn layout_with_default_styles(document: &Document, viewport: ViewportSize) -> LayoutTree {
     layout_document_with_viewport(document, viewport)
 }
 
-fn layout_tree(tree: &mut LayoutTree) {
-    let quirks = tree.quirks_mode == QuirksMode::Quirks;
+fn layout_tree(tree: &mut LayoutTree, fonts: &FontDatabase) {
+    let flags = LayoutFlags::from_mode(tree.quirks_mode);
     let viewport = tree.viewport;
     let Some(root) = tree.root.as_mut() else {
         return;
@@ -101,7 +138,7 @@ fn layout_tree(tree: &mut LayoutTree) {
         height: Some(viewport.height),
         quirky_height: Some(viewport.height),
     };
-    let metrics = layout_box(root, cb, quirks, true);
+    let metrics = layout_box(root, cb, flags, true, fonts);
     let dx = root.box_node().used_margins.left;
     root.translate(dx, metrics.margin_top);
 }
@@ -109,8 +146,9 @@ fn layout_tree(tree: &mut LayoutTree) {
 fn layout_box(
     layout: &mut LayoutBox,
     cb: ContainingBlock,
-    quirks: bool,
+    flags: LayoutFlags,
     is_root: bool,
+    fonts: &FontDatabase,
 ) -> LayoutMetrics {
     let display = layout.display().clone();
     let inline_box = matches!(layout, LayoutBox::InlineNode(_))
@@ -119,7 +157,7 @@ fn layout_box(
             Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
         );
     if inline_box {
-        layout_inline_node(layout, cb, quirks);
+        layout_inline_node(layout, cb, flags, fonts);
         let node = layout.box_node();
         return LayoutMetrics {
             margin_top: node.used_margins.top,
@@ -133,16 +171,18 @@ fn layout_box(
         Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
     );
     let node = layout.box_node_mut();
-    layout_block_node(node, cb, quirks, is_root, shrink_to_fit)
+    layout_block_node(node, cb, flags, is_root, shrink_to_fit, fonts)
 }
 
 fn layout_block_node(
     node: &mut BoxNode,
     cb: ContainingBlock,
-    quirks: bool,
+    flags: LayoutFlags,
     is_root: bool,
     shrink_to_fit: bool,
+    fonts: &FontDatabase,
 ) -> LayoutMetrics {
+    let quirks = flags.quirks;
     let display = node.display.clone();
     let borders = used_borders(&node.style);
     let paddings = used_paddings(&node.style, cb.width);
@@ -156,7 +196,7 @@ fn layout_block_node(
     let (_, own_margin_bottom) =
         resolve_margin(&node.style.get_property("margin-bottom"), cb.width);
     let preferred = if shrink_to_fit {
-        Some(preferred_width(node, cb.width))
+        Some(preferred_width(node, cb.width, fonts))
     } else {
         None
     };
@@ -224,13 +264,14 @@ fn layout_block_node(
             let flow = layout_block_children(
                 &mut node.children,
                 child_cb,
-                quirks,
+                flags,
                 can_collapse_top,
                 can_collapse_bottom,
                 own_margin_top,
                 own_margin_bottom,
                 content_x,
                 content_y,
+                fonts,
             );
             (
                 flow.height,
@@ -239,16 +280,21 @@ fn layout_block_node(
                 flow.all_through,
             )
         } else if !node.children.is_empty() {
-            let (height, _) = layout_inline_children(
+            let root_style = node.style.clone();
+            let result = layout_inline_context(
                 &mut node.children,
                 content_width,
                 content_x,
                 content_y,
                 child_cb,
-                quirks,
+                flags,
+                fonts,
+                &root_style,
             );
-            (height, own_margin_top, own_margin_bottom, false)
+            node.baseline = result.last_baseline.map(|baseline| content_y + baseline);
+            (result.height, own_margin_top, own_margin_bottom, false)
         } else {
+            node.baseline = None;
             (0.0, own_margin_top, own_margin_bottom, true)
         };
     let mut content_height = if let Some(height) = specified_content_height {
@@ -302,13 +348,14 @@ fn layout_block_node(
 fn layout_block_children(
     children: &mut [LayoutBox],
     child_cb: ContainingBlock,
-    quirks: bool,
+    flags: LayoutFlags,
     can_collapse_top: bool,
     can_collapse_bottom: bool,
     own_margin_top: f64,
     own_margin_bottom: f64,
     content_x: f64,
     content_y: f64,
+    fonts: &FontDatabase,
 ) -> FlowResult {
     let mut has_real = false;
     let mut position = 0.0;
@@ -318,7 +365,7 @@ fn layout_block_children(
     let mut effective_bottom = own_margin_bottom;
     let mut all_through = true;
     for child in children.iter_mut() {
-        let metrics = layout_box(child, child_cb, quirks, false);
+        let metrics = layout_box(child, child_cb, flags, false, fonts);
         let margin_left = child.box_node().used_margins.left;
         let margin_top = metrics.margin_top;
         let margin_bottom = metrics.margin_bottom;
@@ -380,39 +427,12 @@ fn layout_block_children(
     }
 }
 
-fn layout_inline_children(
-    children: &mut [LayoutBox],
-    line_width: f64,
-    content_x: f64,
-    content_y: f64,
-    child_cb: ContainingBlock,
-    quirks: bool,
-) -> (f64, f64) {
-    let mut line_x: f64 = 0.0;
-    let mut line_y: f64 = 0.0;
-    let mut line_height: f64 = 0.0;
-    let mut max_line_width: f64 = 0.0;
-    for child in children.iter_mut() {
-        let metrics = layout_inline_item(child, child_cb, quirks);
-        if line_x > EPSILON && line_x + metrics.outer_width > line_width + EPSILON {
-            line_y += line_height;
-            line_x = 0.0;
-            line_height = 0.0;
-        }
-        let margin_left = child.box_node().used_margins.left;
-        let margin_top = child.box_node().used_margins.top;
-        child.translate(
-            content_x + line_x + margin_left,
-            content_y + line_y + margin_top,
-        );
-        line_x += metrics.outer_width;
-        line_height = line_height.max(metrics.outer_height);
-        max_line_width = max_line_width.max(line_x);
-    }
-    (line_y + line_height, max_line_width)
-}
-
-fn layout_inline_item(layout: &mut LayoutBox, cb: ContainingBlock, quirks: bool) -> InlineMetrics {
+pub(crate) fn layout_inline_item(
+    layout: &mut LayoutBox,
+    cb: ContainingBlock,
+    flags: LayoutFlags,
+    fonts: &FontDatabase,
+) -> InlineMetrics {
     let display = layout.display().clone();
     let inline_box = matches!(layout, LayoutBox::InlineNode(_))
         && !matches!(
@@ -420,29 +440,41 @@ fn layout_inline_item(layout: &mut LayoutBox, cb: ContainingBlock, quirks: bool)
             Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
         );
     if inline_box {
-        return layout_inline_node(layout, cb, quirks);
+        return layout_inline_node(layout, cb, flags, fonts);
     }
     let shrink_to_fit = display.is_inline_level();
     let node = layout.box_node_mut();
-    layout_block_node(node, cb, quirks, false, shrink_to_fit);
-    let geometry = layout.box_node().geometry;
-    InlineMetrics {
-        outer_width: geometry.margin_box.width.max(0.0),
-        outer_height: geometry.margin_box.height.max(0.0),
-    }
+    layout_block_node(node, cb, flags, false, shrink_to_fit, fonts);
+    InlineMetrics
 }
 
-fn layout_inline_node(layout: &mut LayoutBox, cb: ContainingBlock, quirks: bool) -> InlineMetrics {
+pub(crate) fn layout_atomic_inline(
+    layout: &mut LayoutBox,
+    cb: ContainingBlock,
+    flags: LayoutFlags,
+    fonts: &FontDatabase,
+) -> InlineMetrics {
+    layout_inline_item(layout, cb, flags, fonts)
+}
+
+fn layout_inline_node(
+    layout: &mut LayoutBox,
+    cb: ContainingBlock,
+    flags: LayoutFlags,
+    fonts: &FontDatabase,
+) -> InlineMetrics {
     let node = layout.box_node_mut();
-    layout_inline_box(node, cb, quirks);
-    let geometry = node.geometry;
-    InlineMetrics {
-        outer_width: geometry.margin_box.width.max(0.0),
-        outer_height: geometry.margin_box.height.max(0.0),
-    }
+    layout_inline_box(node, cb, flags, fonts);
+    InlineMetrics
 }
 
-fn layout_inline_box(node: &mut BoxNode, cb: ContainingBlock, quirks: bool) {
+fn layout_inline_box(
+    node: &mut BoxNode,
+    cb: ContainingBlock,
+    flags: LayoutFlags,
+    fonts: &FontDatabase,
+) {
+    let quirks = flags.quirks;
     let display = node.display.clone();
     let borders = used_borders(&node.style);
     let paddings = used_paddings(&node.style, cb.width);
@@ -496,8 +528,9 @@ fn layout_inline_box(node: &mut BoxNode, cb: ContainingBlock, quirks: bool) {
     let content_y = borders.top + paddings.top;
     let content_width;
     let content_height;
+    let mut last_baseline = None;
     if let Some(text) = node.text.clone() {
-        let text_width = measure_text(&text, node.style.font_size);
+        let text_width = measure_text(&text, &node.style, fonts);
         content_width = if let Some(width) = specified_content_width {
             width
         } else {
@@ -533,25 +566,29 @@ fn layout_inline_box(node: &mut BoxNode, cb: ContainingBlock, quirks: bool) {
             )
         };
     } else {
-        let line_width = specified_content_width.unwrap_or(f64::INFINITY);
+        let line_width = specified_content_width.unwrap_or(cb.width);
         let child_cb = ContainingBlock {
             width: specified_content_width.unwrap_or(cb.width),
             height: cb.height,
             quirky_height: cb.quirky_height,
         };
-        let (children_height, max_line_width) = layout_inline_children(
+        let root_style = node.style.clone();
+        let result = layout_inline_context(
             &mut node.children,
             line_width,
             content_x,
             content_y,
             child_cb,
-            quirks,
+            flags,
+            fonts,
+            &root_style,
         );
+        last_baseline = result.last_baseline;
         content_width = if let Some(width) = specified_content_width {
             width
         } else {
             clamp_width_content(
-                max_line_width,
+                result.max_line_width,
                 &node.style,
                 cb.width,
                 horizontal_edges,
@@ -572,7 +609,7 @@ fn layout_inline_box(node: &mut BoxNode, cb: ContainingBlock, quirks: bool) {
             )
         } else {
             clamp_height_content(
-                children_height,
+                result.height,
                 &node.style,
                 &display,
                 cb,
@@ -582,6 +619,7 @@ fn layout_inline_box(node: &mut BoxNode, cb: ContainingBlock, quirks: bool) {
             )
         };
     }
+    node.baseline = last_baseline.map(|baseline| content_y + baseline);
     set_geometry(
         node,
         borders,
@@ -681,7 +719,10 @@ fn compute_horizontal(
         let margin_right = if right_auto { 0.0 } else { right_value };
         let available = (cb_width - horizontal_edges - margin_left - margin_right).max(0.0);
         let mut content = if shrink_to_fit {
-            preferred.unwrap_or(available).min(available).max(0.0)
+            let preferred_content = preferred
+                .map(|preferred| (preferred - horizontal_edges).max(0.0))
+                .unwrap_or(available);
+            preferred_content.min(available).max(0.0)
         } else {
             available
         };
@@ -801,7 +842,7 @@ fn to_content_size(declared: f64, edges: f64, sizing: BoxSizing) -> f64 {
     }
 }
 
-fn used_borders(style: &ComputedStyle) -> Edges {
+pub(crate) fn used_borders(style: &ComputedStyle) -> Edges {
     Edges::new(
         used_border_side(style, "top"),
         used_border_side(style, "right"),
@@ -821,7 +862,7 @@ fn used_border_side(style: &ComputedStyle, side: &str) -> f64 {
         .max(0.0)
 }
 
-fn used_paddings(style: &ComputedStyle, cb_width: f64) -> Edges {
+pub(crate) fn used_paddings(style: &ComputedStyle, cb_width: f64) -> Edges {
     Edges::new(
         resolve_spacing(&style.get_property("padding-top"), cb_width),
         resolve_spacing(&style.get_property("padding-right"), cb_width),
@@ -836,7 +877,7 @@ fn resolve_spacing(value: &str, cb_width: f64) -> f64 {
         .max(0.0)
 }
 
-fn resolve_margin(value: &str, cb_width: f64) -> (bool, f64) {
+pub(crate) fn resolve_margin(value: &str, cb_width: f64) -> (bool, f64) {
     match parse_length_value(value) {
         LengthValue::Auto => (true, 0.0),
         LengthValue::None => (false, 0.0),
@@ -853,7 +894,7 @@ fn resolve_length(value: LengthValue, base: Option<f64>) -> Option<f64> {
     }
 }
 
-fn parse_length_value(value: &str) -> LengthValue {
+pub(crate) fn parse_length_value(value: &str) -> LengthValue {
     let trimmed = value.trim().to_ascii_lowercase();
     if trimmed.is_empty() || trimmed == "auto" {
         return LengthValue::Auto;
@@ -945,21 +986,34 @@ fn resolve_line_height(style: &ComputedStyle) -> f64 {
     style.font_size * 1.2
 }
 
-fn measure_text(text: &str, font_size: f64) -> f64 {
-    let mut width = 0.0;
-    for character in text.chars() {
-        if character.is_whitespace() {
-            width += font_size * 0.33;
-        } else if character.is_ascii() {
-            width += font_size * 0.6;
-        } else {
-            width += font_size;
-        }
-    }
-    width
+fn measure_text(text: &str, style: &ComputedStyle, fonts: &FontDatabase) -> f64 {
+    let request = crate::inline::font_request(style);
+    let white_space = style.get_property("white-space");
+    let value = white_space.trim().to_ascii_lowercase();
+    let preserve_spaces = matches!(value.as_str(), "pre" | "pre-wrap" | "break-spaces");
+    let preserve_newlines = preserve_spaces || value == "pre-line";
+    let lines: Vec<String> = if preserve_newlines {
+        text.split('\n')
+            .map(|line| {
+                if preserve_spaces {
+                    line.to_owned()
+                } else {
+                    line.split_whitespace().collect::<Vec<_>>().join(" ")
+                }
+            })
+            .collect()
+    } else if preserve_spaces {
+        vec![text.to_owned()]
+    } else {
+        vec![text.split_whitespace().collect::<Vec<_>>().join(" ")]
+    };
+    lines
+        .iter()
+        .map(|line| fonts.shape(line, &request).width)
+        .fold(0.0, f64::max)
 }
 
-fn preferred_width(node: &BoxNode, cb_width: f64) -> f64 {
+fn preferred_width(node: &BoxNode, cb_width: f64, fonts: &FontDatabase) -> f64 {
     let style = &node.style;
     let borders = used_borders(style);
     let paddings = used_paddings(style, cb_width);
@@ -973,26 +1027,26 @@ fn preferred_width(node: &BoxNode, cb_width: f64) -> f64 {
         return to_content_size(width, horizontal_edges, sizing) + horizontal_edges;
     }
     let content_width = if let Some(text) = &node.text {
-        measure_text(text, style.font_size)
+        measure_text(text, style, fonts)
     } else if node.children.is_empty() {
         0.0
     } else if node.children.iter().all(LayoutBox::is_inline_level) {
         node.children
             .iter()
-            .map(|child| preferred_outer_width(child, cb_width))
+            .map(|child| preferred_outer_width(child, cb_width, fonts))
             .sum()
     } else {
         node.children
             .iter()
-            .map(|child| preferred_outer_width(child, cb_width))
+            .map(|child| preferred_outer_width(child, cb_width, fonts))
             .fold(0.0, f64::max)
     };
     content_width + horizontal_edges
 }
 
-fn preferred_outer_width(layout: &LayoutBox, cb_width: f64) -> f64 {
+fn preferred_outer_width(layout: &LayoutBox, cb_width: f64, fonts: &FontDatabase) -> f64 {
     let node = layout.box_node();
     let (_, margin_left) = resolve_margin(&node.style.get_property("margin-left"), cb_width);
     let (_, margin_right) = resolve_margin(&node.style.get_property("margin-right"), cb_width);
-    preferred_width(node, cb_width) + margin_left + margin_right
+    preferred_width(node, cb_width, fonts) + margin_left + margin_right
 }
