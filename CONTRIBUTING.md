@@ -142,28 +142,28 @@ cargo check --workspace --all-targets
 Headless PNG render:
 
 ```sh
-./build/apricus --headless out.png --width 800 --height 600
+./build/apricus --headless out.png page.html --width 800 --height 600
 ```
 
 On Windows, run:
 
 ```sh
-./build/apricus.exe --headless out.png --width 800 --height 600
+./build/apricus.exe --headless out.png page.html --width 800 --height 600
 ```
 
 Windowed preview:
 
 ```sh
-./build/apricus --window --width 800 --height 600
+./build/apricus --window page.html --width 800 --height 600
 ```
 
 On Windows, run:
 
 ```sh
-./build/apricus.exe --window --width 800 --height 600
+./build/apricus.exe --window page.html --width 800 --height 600
 ```
 
-The CSS engine (`apricus-css`) parses stylesheets, matches selectors, and computes styles, and the layout engine (`apricus-layout`) builds layout trees and box model geometry from those styles. Neither is yet connected to the renderer or FFI shell. The current renderer draws a hardcoded stub display list containing a single orange rectangle. Script execution is not implemented yet.
+The shell renders HTML documents end to end: `apricus-html` parses the markup, `apricus-css` resolves styles, `apricus-layout` builds the layout tree, shapes text, and paints a display list of rectangles and glyph outlines, and the Cairo renderer rasterizes that list. Input files are limited to 64 MiB, and layout tree depth is capped so deeply nested markup cannot exhaust the stack. Script execution is not implemented yet.
 
 ## Tests
 
@@ -179,7 +179,7 @@ Run the C++ graphics tests:
 ctest --test-dir build --output-on-failure
 ```
 
-The HTML parser tests read vendored html5lib fixtures from `crates/apricus-html/tests/html5lib-tests`. To test against another checkout, set `APRICUS_HTML5LIB_TESTS` to its path.
+The painting tests in `crates/apricus-layout/tests/paint.rs` and the FFI tests in `crates/apricus-ffi` cover the document-to-display-list pipeline. The HTML parser tests read vendored html5lib fixtures from `crates/apricus-html/tests/html5lib-tests`. To test against another checkout, set `APRICUS_HTML5LIB_TESTS` to its path.
 
 On Windows with PowerShell:
 

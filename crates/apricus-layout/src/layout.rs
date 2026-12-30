@@ -70,9 +70,13 @@ struct FlowResult {
 
 pub(crate) struct InlineMetrics;
 
-fn default_fonts() -> &'static FontDatabase {
+pub fn system_fonts() -> &'static FontDatabase {
     static FONTS: OnceLock<FontDatabase> = OnceLock::new();
     FONTS.get_or_init(FontDatabase::system)
+}
+
+fn default_fonts() -> &'static FontDatabase {
+    system_fonts()
 }
 
 pub fn compute_layout(

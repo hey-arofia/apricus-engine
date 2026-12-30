@@ -2,7 +2,7 @@
 
 Apricus Engine is an experimental browser engine written in Rust and C++20. It combines a cache-friendly arena DOM, a WHATWG HTML5 tokenizer and tree builder, a CSS parser with selector matching, cascade, and computed styles, a layout engine with formatting trees and box model geometry, a Cairo-based software renderer, and a small SDL2 preview shell behind a `cxx` FFI boundary.
 
-The DOM, HTML parsing, CSS style computation, and layout engine stacks are implemented and verified against the html5lib test suites and vendored Web Platform Tests fixtures alongside focused layout tests. The rendering pipeline is still driven by a hardcoded display list and is not yet connected to layout.
+The DOM, HTML parsing, CSS style computation, layout engine, and software rendering stacks are connected end to end. HTML documents are parsed, styled, laid out, converted into a display list of backgrounds, borders, and shaped glyph outlines, and rasterized to a pixel buffer or PNG image. The pipeline is verified against the html5lib test suites, vendored Web Platform Tests fixtures, and focused layout, painting, and graphics tests.
 
 ## Current Capabilities
 
@@ -56,13 +56,18 @@ The DOM, HTML parsing, CSS style computation, and layout engine stacks are imple
 - Rendering and shell
   - Cairo ARGB32 rasterization to straight RGBA8 pixel buffers
   - PNG output via libpng
-  - Resizable SDL2 window with 60 FPS pacing
-  - Headless and windowed modes with configurable dimensions
-  - Rendering currently uses a hardcoded stub display list; layout is not yet connected to painting or the FFI shell
+  - Resizable SDL2 window with 60 FPS pacing, reflow on resize, and wheel scrolling
+  - Headless, windowed, and DOM dump modes with configurable viewport dimensions
+  - Bounded input file reading with clear errors for missing, unreadable, or oversized files
+  - Document rendering from HTML through layout and painting to a display list
+  - Backgrounds, per-side borders, visibility handling, and scroll offsets in painting
+  - Text painted from shaped glyph outlines using the same font faces selected during layout
+  - Layout tree depth limit that prevents stack exhaustion on maliciously nested markup
 - Rust/C++ boundary
   - Static Rust library linked into the CMake target
   - C++ bindings generated with `cxx`
-  - Display command conversion from idiomatic Rust enums to a C++-friendly tagged representation
+  - Display command conversion from idiomatic Rust enums to a C++-friendly tagged representation, including filled vector paths for glyph outlines
+  - `render_html` entry point that runs parsing, styling, layout, and painting for the shell
   - Viewport state and hooks exposed through the FFI layer
 
 ## Building and Testing

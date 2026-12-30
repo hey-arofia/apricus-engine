@@ -7,6 +7,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+apricus-core = { path = "../apricus-core" }
 apricus-css = { path = "../apricus-css" }
 apricus-dom = { path = "../apricus-dom" }
 rustybuzz = "0.20.1"

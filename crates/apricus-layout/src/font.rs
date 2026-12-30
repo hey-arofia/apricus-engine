@@ -520,6 +520,12 @@ impl FontDatabase {
         }
     }
 
+    pub(crate) fn face_source(&self, index: usize) -> Option<(Arc<Vec<u8>>, u32)> {
+        let face = self.faces.get(index)?;
+        let data = face.source.data()?;
+        Some((data, face.index))
+    }
+
     pub fn fallback_metrics(&self, font_size: f64) -> FontMetrics {
         FontMetrics {
             ascent: font_size * 0.8,
