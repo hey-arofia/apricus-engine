@@ -11,13 +11,14 @@ pub use font::{
 };
 pub use geometry::{BoxGeometry, BoxSizing, Edges, Rect};
 pub use layout::{
-    compute_layout, compute_layout_with_fonts, compute_layout_with_options, layout_document,
-    layout_document_with_fonts, layout_document_with_viewport, layout_with_default_styles,
-    system_fonts, LayoutOptions,
+    compute_layout, compute_layout_with_fonts, compute_layout_with_options,
+    compute_layout_with_resources, layout_document, layout_document_with_fonts,
+    layout_document_with_viewport, layout_with_default_styles, system_fonts, LayoutOptions,
 };
 pub use paint::{paint_tree, paint_tree_with_scroll};
 pub use tree::{
-    BoxNode, Display, InlineFragment, LayoutBox, LayoutBoxIter, LayoutTree, TextFragment,
+    BoxNode, Display, ImageNode, InlineFragment, LayoutBox, LayoutBoxIter, LayoutTree,
+    TextFragment,
 };
 
 pub fn build_layout_tree(

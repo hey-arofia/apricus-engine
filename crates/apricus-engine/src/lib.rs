@@ -1,4 +1,4 @@
-use apricus_core::DisplayList;
+use apricus_core::{DisplayList, ImageMap, ImageResource};
 use apricus_css::parser::{media_query_matches, MediaContext, Stylesheet};
 use apricus_css::style::{ComputedStyleMap, LoadedStylesheet, StyleResolver};
 use apricus_css::value::ViewportSize;
@@ -78,6 +78,83 @@ pub struct LoadedPage {
     pub script_errors: Vec<String>,
 }
 
+pub struct Page {
+    runtime: script::ScriptRuntime,
+    viewport: ViewportSize,
+    scroll_x: f64,
+    scroll_y: f64,
+}
+
+impl Page {
+    pub fn load(html: &str, options: &RenderOptions<'_>) -> Self {
+        let document = apricus_html::parse_document(html, false);
+        let mut runtime = script::ScriptRuntime::new(
+            document,
+            options.base_url,
+            Arc::clone(&options.loader),
+            options.viewport,
+        );
+        runtime.run_document_scripts();
+        Self {
+            runtime,
+            viewport: options.viewport,
+            scroll_x: options.scroll_x,
+            scroll_y: options.scroll_y,
+        }
+    }
+
+    pub fn render(&self) -> DisplayList {
+        self.runtime.paint(self.scroll_x, self.scroll_y)
+    }
+
+    pub fn resize(&mut self, width: f64, height: f64) {
+        if width > 0.0 && height > 0.0 {
+            self.viewport = ViewportSize { width, height };
+            self.runtime.set_viewport(self.viewport);
+        }
+    }
+
+    pub fn scroll_by(&mut self, dx: f64, dy: f64) {
+        if dx.is_finite() && dy.is_finite() {
+            self.scroll_x = (self.scroll_x + dx).max(0.0);
+            self.scroll_y = (self.scroll_y + dy).max(0.0);
+        }
+    }
+
+    pub fn click(&mut self, x: f64, y: f64) -> bool {
+        self.runtime
+            .dispatch_event_at("click", x + self.scroll_x, y + self.scroll_y)
+    }
+
+    pub fn eval(&mut self, code: &str) -> String {
+        self.runtime.eval_script(code)
+    }
+
+    pub fn tick(&mut self) {
+        self.runtime.tick();
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.runtime.title()
+    }
+
+    pub fn console(&self) -> Vec<String> {
+        self.runtime.console()
+    }
+
+    pub fn script_errors(&self) -> Vec<String> {
+        self.runtime.script_errors().to_vec()
+    }
+
+    pub fn with_document<R>(&self, f: impl FnOnce(&Document) -> R) -> R {
+        self.runtime.with_document(f)
+    }
+
+    pub fn dump_dom(&self) -> String {
+        self.runtime.with_document(apricus_dom::dump_tree)
+    }
+}
+
 pub fn load_page(html: &str, options: &RenderOptions<'_>) -> LoadedPage {
     let document = apricus_html::parse_document(html, false);
     let (document, script_outcome) = script::execute_scripts(
@@ -103,15 +180,22 @@ pub fn load_page(html: &str, options: &RenderOptions<'_>) -> LoadedPage {
         fetch_text(loader.as_ref(), url)
     }));
     let styles = resolver.resolve(&document);
+    let images = load_images(
+        &document,
+        &styles,
+        options.base_url,
+        options.loader.as_ref(),
+    );
     let fonts: &FontDatabase = match options.fonts {
         Some(fonts) => fonts,
         None => apricus_layout::system_fonts(),
     };
-    let tree = apricus_layout::compute_layout_with_fonts(
+    let tree = apricus_layout::compute_layout_with_resources(
         &document,
         &styles,
         options.viewport,
         fonts,
+        &images,
     );
     let display_list =
         apricus_layout::paint_tree_with_scroll(&tree, fonts, options.scroll_x, options.scroll_y);
@@ -233,7 +317,7 @@ fn is_stylesheet_link(document: &Document, node: apricus_dom::NodeId) -> bool {
     true
 }
 
-pub fn fetch_text(loader: &dyn ResourceLoader, url: &str) -> Option<String> {
+pub fn fetch_bytes(loader: &dyn ResourceLoader, url: &str) -> Option<Vec<u8>> {
     let bytes = if url.trim_start().starts_with("data:") {
         decode_data_url(url)?
     } else {
@@ -242,9 +326,99 @@ pub fn fetch_text(loader: &dyn ResourceLoader, url: &str) -> Option<String> {
     if bytes.len() > MAX_RESOURCE_BYTES {
         return None;
     }
+    Some(bytes)
+}
+
+pub fn fetch_text(loader: &dyn ResourceLoader, url: &str) -> Option<String> {
+    let bytes = fetch_bytes(loader, url)?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
     Some(text)
+}
+
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+
+pub fn decode_image(bytes: &[u8]) -> Option<ImageResource> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIMENSION
+        || height > MAX_IMAGE_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
+    {
+        return None;
+    }
+    let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = decoded.dimensions();
+    Some(ImageResource {
+        width,
+        height,
+        pixels: decoded.into_raw(),
+    })
+}
+
+fn css_url_value(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let start = lower.find("url(")? + 4;
+    let rest = &value[start..];
+    let end = rest.find(')')?;
+    let inner = rest[..end].trim().trim_matches(['\'', '"']).trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_owned())
+    }
+}
+
+pub(crate) fn load_images(
+    document: &Document,
+    styles: &ComputedStyleMap,
+    base_url: Option<&str>,
+    loader: &dyn ResourceLoader,
+) -> ImageMap {
+    let mut images = ImageMap::new();
+    let mut pending: Vec<String> = Vec::new();
+    for node in document.descendants_inclusive(document.root()) {
+        if document.element(node).is_none() {
+            continue;
+        }
+        if document
+            .local_name(node)
+            .is_some_and(|name| name.eq_ignore_ascii_case("img"))
+        {
+            if let Some(src) = document.attribute(node, "src") {
+                let src = src.trim();
+                if !src.is_empty() {
+                    pending.push(src.to_owned());
+                }
+            }
+        }
+        let background = styles.property(node, "background-image");
+        if let Some(url) = css_url_value(&background) {
+            pending.push(url);
+        }
+    }
+    pending.sort();
+    pending.dedup();
+    for raw in pending {
+        if images.contains_key(&raw) {
+            continue;
+        }
+        let resolved = resolve_url(base_url, &raw);
+        let Some(bytes) = fetch_bytes(loader, &resolved) else {
+            continue;
+        };
+        let Some(resource) = decode_image(&bytes) else {
+            continue;
+        };
+        images.insert(raw, resource.clone());
+        images.insert(resolved, resource);
+    }
+    images
 }
 
 pub fn resolve_url(base: Option<&str>, reference: &str) -> String {
@@ -588,6 +762,193 @@ mod tests {
             .find(|node| page.document.local_name(*node) == Some("body"))
             .expect("body element");
         assert_eq!(page.document.attribute(body, "id"), Some("ok"));
+    }
+
+    #[test]
+    fn loads_and_paints_img_and_background_images() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let picture = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        picture
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("encode png");
+        assert!(crate::decode_image(cursor.get_ref()).is_some(), "decode png");
+        let loader = MemoryLoader::new().insert("https://site.test/pic.png", cursor.into_inner());
+        let html = "<!doctype html><html><body style=\"margin: 0\"><img src=\"pic.png\"><div style=\"width: 40px; height: 30px; background-image: url('pic.png')\"></div></body></html>";
+        let page = load_page(
+            html,
+            &RenderOptions {
+                viewport: viewport(),
+                base_url: Some("https://site.test/index.html"),
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                loader: Arc::new(loader),
+                fonts: None,
+            },
+        );
+        let images: Vec<_> = page
+            .display_list
+            .iter()
+            .filter_map(|command| match command {
+                DisplayCommand::DrawImage(image) => Some(image),
+                _ => None,
+            })
+            .collect();
+        let boxes = page.tree.boxes();
+        let tree_info: Vec<String> = boxes
+            .iter()
+            .map(|item| {
+                format!(
+                    "{:?} children={} image={} bg={} css_bg={:?} rect={:?}",
+                    item.display(),
+                    item.children().len(),
+                    item.box_node().image.is_some(),
+                    item.box_node().background_image.is_some(),
+                    item.node()
+                        .map(|node| page.styles.property(node, "background-image")),
+                    item.geometry().border_box
+                )
+            })
+            .collect();
+        assert!(
+            images.len() >= 2,
+            "expected img and background draws, got {} commands, boxes={:?}, dom={}",
+            page.display_list.len(),
+            tree_info,
+            apricus_dom::dump_tree(&page.document),
+        );
+        let natural = images
+            .iter()
+            .find(|image| image.rect.width == 2.0 && image.rect.height == 2.0)
+            .expect("natural img draw");
+        assert_eq!(natural.pixel_width, 2);
+        assert_eq!(natural.pixels, vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]);
+        let background = images
+            .iter()
+            .find(|image| image.rect.width == 40.0 && image.rect.height == 30.0)
+            .expect("background image draw");
+        assert_eq!(background.rect.y, 18.0);
+    }
+
+    #[test]
+    fn lays_out_positioned_forms_and_list_markers() {
+        let html = "<!doctype html><html><body style=\"margin: 0\"><div style=\"height: 50px\"></div><div id=\"abs\" style=\"position: absolute; left: 10px; top: 20px; width: 30px; height: 15px; background-color: rgb(1, 2, 3)\"></div><div id=\"rel\" style=\"position: relative; left: 7px; top: 5px; width: 20px; height: 10px; background-color: rgb(4, 5, 6)\"></div><input id=\"inp\" value=\"hello\"><button id=\"btn\">Press</button><ul><li id=\"li\">One</li></ul></body></html>";
+        let page = load_page(
+            html,
+            &RenderOptions {
+                viewport: viewport(),
+                base_url: None,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                loader: Arc::new(MemoryLoader::new()),
+                fonts: None,
+            },
+        );
+        let find_rect = |color: Color| {
+            page.display_list
+                .iter()
+                .find_map(|command| match command {
+                    DisplayCommand::FillRect(fill) if fill.color == color => Some(fill.rect),
+                    _ => None,
+                })
+                .expect("background rect")
+        };
+        let absolute = find_rect(Color::rgb(1, 2, 3));
+        assert_eq!(absolute.x, 10.0);
+        assert_eq!(absolute.y, 20.0);
+        assert_eq!(absolute.width, 30.0);
+        assert_eq!(absolute.height, 15.0);
+        let relative = find_rect(Color::rgb(4, 5, 6));
+        assert_eq!(relative.x, 7.0);
+        assert_eq!(relative.y, 55.0);
+        let find_node = |id: &str| {
+            page.document
+                .descendants_inclusive(page.document.root())
+                .find(|node| page.document.attribute(*node, "id") == Some(id))
+                .unwrap_or_else(|| panic!("missing node {id}"))
+        };
+        let input = page.tree.find(find_node("inp")).expect("input box");
+        assert!((input.geometry().border_box.width - 159.0).abs() < 0.01);
+        assert!((input.geometry().border_box.height - 20.0).abs() < 0.01);
+        let item = page.tree.find(find_node("li")).expect("list item box");
+        assert_eq!(item.box_node().list_marker.as_deref(), Some("disc"));
+        let button = page.tree.find(find_node("btn")).expect("button box");
+        assert!(button.geometry().border_box.width > 20.0);
+        assert!(button.geometry().border_box.height >= 18.0);
+    }
+
+    #[test]
+    fn live_page_dispatches_clicks_evaluates_scripts_and_resizes() {
+        let html = "<!doctype html><html><head></head><body style=\"margin: 0\"><button id=\"b\" style=\"width: 100px; height: 40px\">Go</button><div id=\"out\"></div><script>document.getElementById('b').addEventListener('click', function () { document.getElementById('out').textContent = 'clicked'; document.title = 'Done'; console.log('clicked'); });</script></body></html>";
+        let options = RenderOptions {
+            viewport: viewport(),
+            base_url: None,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            loader: Arc::new(MemoryLoader::new()),
+            fonts: None,
+        };
+        let mut page = Page::load(html, &options);
+        assert!(page.click(50.0, 20.0));
+        assert_eq!(page.title().as_deref(), Some("Done"));
+        assert_eq!(page.console(), vec!["clicked".to_owned()]);
+        assert!(page.script_errors().is_empty());
+        let output = page.with_document(|document| {
+            let node = document
+                .descendants_inclusive(document.root())
+                .find(|node| document.attribute(*node, "id") == Some("out"))
+                .unwrap();
+            document
+                .descendants(node)
+                .filter_map(|child| match document.kind(child) {
+                    Some(NodeKind::Text(text)) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<String>()
+        });
+        assert_eq!(output, "clicked");
+        assert_eq!(page.eval("document.getElementById('out').textContent"), "clicked");
+        assert_eq!(page.eval("2 + 3"), "5");
+        page.resize(320.0, 240.0);
+        assert!(!page.render().is_empty());
+        assert!(page.dump_dom().contains("clicked"));
+    }
+
+    #[test]
+    fn lays_out_flex_row_and_column() {
+        let html = "<!doctype html><html><body style=\"margin: 0\"><div id=\"row\" style=\"display: flex; gap: 10px; align-items: center; justify-content: center; width: 300px; height: 60px\"><div id=\"a\" style=\"width: 50px; height: 20px; background-color: rgb(10, 20, 30)\"></div><div id=\"b\" style=\"width: 70px; height: 40px; background-color: rgb(40, 50, 60)\"></div></div><div id=\"col\" style=\"display: flex; flex-direction: column; row-gap: 5px; width: 100px\"><div id=\"c\" style=\"height: 10px; background-color: rgb(70, 80, 90)\"></div><div id=\"d\" style=\"height: 15px; background-color: rgb(90, 80, 70)\"></div></div></body></html>";
+        let page = load_page(
+            html,
+            &RenderOptions {
+                viewport: viewport(),
+                base_url: None,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                loader: Arc::new(MemoryLoader::new()),
+                fonts: None,
+            },
+        );
+        let find_node = |id: &str| {
+            page.document
+                .descendants_inclusive(page.document.root())
+                .find(|node| page.document.attribute(*node, "id") == Some(id))
+                .unwrap_or_else(|| panic!("missing node {id}"))
+        };
+        let a = page.tree.find(find_node("a")).unwrap().box_node();
+        let b = page.tree.find(find_node("b")).unwrap().box_node();
+        assert_eq!(a.geometry.border_box.x, 85.0);
+        assert_eq!(a.geometry.border_box.y, 20.0);
+        assert_eq!(b.geometry.border_box.x, 145.0);
+        assert_eq!(b.geometry.border_box.y, 10.0);
+        let c = page.tree.find(find_node("c")).unwrap().box_node();
+        let d = page.tree.find(find_node("d")).unwrap().box_node();
+        assert_eq!(c.geometry.border_box.y, 60.0);
+        assert_eq!(c.geometry.border_box.width, 100.0);
+        assert_eq!(d.geometry.border_box.y, 75.0);
+        assert_eq!(d.geometry.border_box.width, 100.0);
     }
 
     #[test]

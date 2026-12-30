@@ -17,9 +17,13 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
-const UA_CSS: &str = "head, style, script, title, meta, link { display: none; } html, body, div, p, main, section, article, header, footer, nav, ul, ol, li, h1, h2, h3, h4, h5, h6, table, form, fieldset, blockquote, pre, figure, figcaption, dl, dt, dd, address { display: block; } button, input, select, textarea { display: inline-block; } table { display: table; } thead { display: table-header-group; } tbody { display: table-row-group; } tfoot { display: table-footer-group; } tr { display: table-row; } td, th { display: table-cell; } caption { display: table-caption; } col { display: table-column; } colgroup { display: table-column-group; } input[type=\"hidden\" i] { display: none; } input[type=\"radio\" i], input[type=\"checkbox\" i], input[type=\"reset\" i], input[type=\"button\" i], input[type=\"submit\" i], input[type=\"color\" i], input[type=\"search\" i], select, button { box-sizing: border-box; }";
+const UA_CSS: &str = "head, style, script, title, meta, link { display: none; } html, body, div, p, main, section, article, header, footer, nav, ul, ol, h1, h2, h3, h4, h5, h6, table, form, fieldset, blockquote, pre, figure, figcaption, dl, dt, dd, address { display: block; } li { display: list-item; } button, input, select, textarea { display: inline-block; } table { display: table; } thead { display: table-header-group; } tbody { display: table-row-group; } tfoot { display: table-footer-group; } tr { display: table-row; } td, th { display: table-cell; } caption { display: table-caption; } col { display: table-column; } colgroup { display: table-column-group; } input[type=\"hidden\" i] { display: none; } input[type=\"radio\" i], input[type=\"checkbox\" i], input[type=\"reset\" i], input[type=\"button\" i], input[type=\"submit\" i], input[type=\"color\" i], input[type=\"search\" i], select, button { box-sizing: border-box; }";
 
 const UA_QUIRKS_CSS: &str = "input:not([type=\"image\" i]), textarea { box-sizing: border-box; }";
+
+const UA_REPLACED_CSS: &str = "img, canvas, video, iframe, object, embed { display: inline-block; } ul { list-style-type: disc; } ol { list-style-type: decimal; } a:any-link { color: rgb(0, 0, 238); text-decoration: underline; }";
+
+const UA_FORM_CSS: &str = "input, button, select, textarea { font-family: sans-serif; font-size: 13.3333px; line-height: normal; color: rgb(0, 0, 0); background-color: rgb(255, 255, 255); border: 1px solid rgb(118, 118, 118); padding: 1px 2px; } button, input[type=\"submit\" i], input[type=\"reset\" i], input[type=\"button\" i] { background-color: rgb(239, 239, 239); padding: 1px 6px; } textarea { padding: 2px; } select { padding: 0 2px; } input[type=\"checkbox\" i], input[type=\"radio\" i] { width: 13px; height: 13px; padding: 0; } input[type=\"hidden\" i] { display: none; }";
 
 const UA_TYPOGRAPHY_CSS: &str = "body { margin: 8px; } b, strong { font-weight: bold; } i, em, cite, var { font-style: italic; } h1, h2, h3, h4, h5, h6 { font-weight: bold; margin-top: 0.67em; margin-bottom: 0.67em; } h1 { font-size: 2em; } h2 { font-size: 1.5em; } h3 { font-size: 1.17em; } h4 { font-size: 1em; } h5 { font-size: 0.83em; } h6 { font-size: 0.67em; } p, dl, blockquote, figure, pre { margin-top: 1em; margin-bottom: 1em; } ul, ol { margin-top: 1em; margin-bottom: 1em; padding-left: 40px; } pre { white-space: pre; font-family: monospace; } code, kbd, samp { font-family: monospace; } hr { display: block; margin-top: 0.5em; margin-bottom: 0.5em; border-top: 1px solid rgb(128, 128, 128); }";
 
@@ -36,6 +40,16 @@ fn ua_quirks_stylesheet() -> &'static Stylesheet {
 fn ua_typography_stylesheet() -> &'static Stylesheet {
     static UA_TYPOGRAPHY: OnceLock<Stylesheet> = OnceLock::new();
     UA_TYPOGRAPHY.get_or_init(|| Stylesheet::parse(UA_TYPOGRAPHY_CSS))
+}
+
+fn ua_replaced_stylesheet() -> &'static Stylesheet {
+    static UA_REPLACED: OnceLock<Stylesheet> = OnceLock::new();
+    UA_REPLACED.get_or_init(|| Stylesheet::parse(UA_REPLACED_CSS))
+}
+
+fn ua_form_stylesheet() -> &'static Stylesheet {
+    static UA_FORM: OnceLock<Stylesheet> = OnceLock::new();
+    UA_FORM.get_or_init(|| Stylesheet::parse(UA_FORM_CSS))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +189,22 @@ impl StyleResolver {
             }
             collect_sheet_rules(
                 ua_typography_stylesheet(),
+                Origin::UserAgent,
+                &mut source,
+                &mut order,
+                &mut rules,
+                self.base_url.as_deref(),
+            );
+            collect_sheet_rules(
+                ua_replaced_stylesheet(),
+                Origin::UserAgent,
+                &mut source,
+                &mut order,
+                &mut rules,
+                self.base_url.as_deref(),
+            );
+            collect_sheet_rules(
+                ua_form_stylesheet(),
                 Origin::UserAgent,
                 &mut source,
                 &mut order,

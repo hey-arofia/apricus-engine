@@ -2,12 +2,16 @@ mod viewport;
 
 use apricus_core::{
     Color as CoreColor, DisplayCommand as CoreDisplayCommand, DisplayList as CoreDisplayList,
-    DrawBorder as CoreDrawBorder, DrawText as CoreDrawText, FillPath as CoreFillPath,
-    FillRect as CoreFillRect, Point as CorePoint, Rect as CoreRect,
+    DrawBorder as CoreDrawBorder, DrawImage as CoreDrawImage, DrawText as CoreDrawText,
+    FillPath as CoreFillPath, FillRect as CoreFillRect, Point as CorePoint, Rect as CoreRect,
 };
 use apricus_css::value::ViewportSize;
 
 pub use viewport::ViewportState;
+
+pub struct PageState {
+    page: apricus_engine::Page,
+}
 
 #[cxx::bridge(namespace = "apricus_ffi")]
 mod ffi {
@@ -60,11 +64,19 @@ mod ffi {
         color: Color,
     }
 
+    struct DrawImage {
+        rect: Rect,
+        pixel_width: u32,
+        pixel_height: u32,
+        pixels: Vec<u8>,
+    }
+
     enum DisplayCommandTag {
         FillRect,
         DrawBorder,
         DrawText,
         FillPath,
+        DrawImage,
     }
 
     struct DisplayCommand {
@@ -73,6 +85,7 @@ mod ffi {
         draw_border: DrawBorder,
         draw_text: DrawText,
         fill_path: FillPath,
+        draw_image: DrawImage,
     }
 
     struct DisplayList {
@@ -99,18 +112,30 @@ mod ffi {
         ) -> DisplayList;
         fn dump_dom(html: &str) -> String;
         fn new_viewport_state(width: u32, height: u32) -> Box<ViewportState>;
-        fn on_resize(&mut self, width: u32, height: u32);
-        fn on_scroll(&mut self, delta_x: f32, delta_y: f32);
-        fn width(&self) -> u32;
-        fn height(&self) -> u32;
-        fn scroll_x(&self) -> f32;
-        fn scroll_y(&self) -> f32;
+        fn on_resize(self: &mut ViewportState, width: u32, height: u32);
+        fn on_scroll(self: &mut ViewportState, delta_x: f32, delta_y: f32);
+        fn width(self: &ViewportState) -> u32;
+        fn height(self: &ViewportState) -> u32;
+        fn scroll_x(self: &ViewportState) -> f32;
+        fn scroll_y(self: &ViewportState) -> f32;
+
+        type PageState;
+
+        fn new_page(html: &str, base_url: &str, width: u32, height: u32) -> Box<PageState>;
+        fn page_render(self: &PageState) -> DisplayList;
+        fn page_resize(self: &mut PageState, width: u32, height: u32);
+        fn page_scroll(self: &mut PageState, delta_x: f32, delta_y: f32);
+        fn page_click(self: &mut PageState, x: f32, y: f32) -> bool;
+        fn page_eval(self: &mut PageState, script: &str) -> String;
+        fn page_title(self: &PageState) -> String;
+        fn page_describe(self: &PageState) -> String;
+        fn page_dump_dom(self: &PageState) -> String;
     }
 }
 
 pub use ffi::{
-    Color, DisplayCommand, DisplayCommandTag, DisplayList, DrawBorder, DrawText, FillPath, FillRect,
-    Point, Rect,
+    Color, DisplayCommand, DisplayCommandTag, DisplayList, DrawBorder, DrawImage, DrawText,
+    FillPath, FillRect, Point, Rect,
 };
 
 fn convert_color(color: CoreColor) -> Color {
@@ -180,6 +205,12 @@ fn empty_command(tag: DisplayCommandTag) -> DisplayCommand {
             contours: Vec::new(),
             color: default_color(),
         },
+        draw_image: DrawImage {
+            rect: default_rect(),
+            pixel_width: 0,
+            pixel_height: 0,
+            pixels: Vec::new(),
+        },
     }
 }
 
@@ -216,6 +247,15 @@ fn convert_fill_path(path: CoreFillPath) -> FillPath {
     }
 }
 
+fn convert_draw_image(image: CoreDrawImage) -> DrawImage {
+    DrawImage {
+        rect: convert_rect(image.rect),
+        pixel_width: image.pixel_width,
+        pixel_height: image.pixel_height,
+        pixels: image.pixels,
+    }
+}
+
 fn convert_command(command: CoreDisplayCommand) -> DisplayCommand {
     let mut converted = empty_command(DisplayCommandTag::FillRect);
 
@@ -235,6 +275,10 @@ fn convert_command(command: CoreDisplayCommand) -> DisplayCommand {
         CoreDisplayCommand::FillPath(path) => {
             converted.tag = DisplayCommandTag::FillPath;
             converted.fill_path = convert_fill_path(path);
+        }
+        CoreDisplayCommand::DrawImage(image) => {
+            converted.tag = DisplayCommandTag::DrawImage;
+            converted.draw_image = convert_draw_image(image);
         }
     }
 
@@ -311,6 +355,87 @@ pub fn new_viewport_state(width: u32, height: u32) -> Box<ViewportState> {
     Box::new(ViewportState::new(width, height))
 }
 
+fn page_options<'a>(
+    base_url: &'a str,
+    width: u32,
+    height: u32,
+) -> apricus_engine::RenderOptions<'a> {
+    let loader: std::sync::Arc<dyn apricus_engine::ResourceLoader> =
+        std::sync::Arc::new(apricus_engine::FileLoader);
+    apricus_engine::RenderOptions {
+        viewport: ViewportSize {
+            width: f64::from(width.max(1)),
+            height: f64::from(height.max(1)),
+        },
+        base_url: if base_url.trim().is_empty() {
+            None
+        } else {
+            Some(base_url)
+        },
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        loader,
+        fonts: None,
+    }
+}
+
+pub fn new_page(html: &str, base_url: &str, width: u32, height: u32) -> Box<PageState> {
+    let options = page_options(base_url, width, height);
+    Box::new(PageState {
+        page: apricus_engine::Page::load(html, &options),
+    })
+}
+
+impl PageState {
+    pub fn page_render(&self) -> DisplayList {
+        convert_display_list(self.page.render())
+    }
+
+    pub fn page_resize(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.page.resize(f64::from(width), f64::from(height));
+        }
+    }
+
+    pub fn page_scroll(&mut self, delta_x: f32, delta_y: f32) {
+        self.page
+            .scroll_by(f64::from(delta_x), f64::from(delta_y));
+    }
+
+    pub fn page_click(&mut self, x: f32, y: f32) -> bool {
+        self.page.click(f64::from(x), f64::from(y))
+    }
+
+    pub fn page_eval(&mut self, script: &str) -> String {
+        self.page.eval(script)
+    }
+
+    pub fn page_title(&self) -> String {
+        self.page.title().unwrap_or_default()
+    }
+
+    pub fn page_describe(&self) -> String {
+        let errors = self.page.script_errors();
+        let console = self.page.console();
+        let mut output = String::new();
+        if !errors.is_empty() {
+            output.push_str("script errors: ");
+            output.push_str(&errors.join(" | "));
+            output.push('\n');
+        }
+        for line in console {
+            output.push_str("console: ");
+            output.push_str(&line);
+            output.push('\n');
+        }
+        output
+    }
+
+    pub fn page_dump_dom(&self) -> String {
+        self.page.dump_dom()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,9 +469,20 @@ mod tests {
                 contours: vec![0],
                 color: CoreColor::rgb(12, 13, 14),
             }),
+            CoreDisplayCommand::DrawImage(CoreDrawImage {
+                rect: CoreRect {
+                    x: 1.0,
+                    y: 2.0,
+                    width: 3.0,
+                    height: 4.0,
+                },
+                pixel_width: 1,
+                pixel_height: 1,
+                pixels: vec![255, 0, 0, 255],
+            }),
         ]);
 
-        assert_eq!(converted.commands.len(), 3);
+        assert_eq!(converted.commands.len(), 4);
 
         let border = &converted.commands[0];
         assert!(border.tag == DisplayCommandTag::DrawBorder);
@@ -369,6 +505,11 @@ mod tests {
         assert_eq!(path.fill_path.points[1].x, 3.0);
         assert_eq!(path.fill_path.contours, vec![0]);
         assert_eq!(path.fill_path.color.g, 13);
+
+        let image = &converted.commands[3];
+        assert!(image.tag == DisplayCommandTag::DrawImage);
+        assert_eq!(image.draw_image.pixel_width, 1);
+        assert_eq!(image.draw_image.pixels, vec![255, 0, 0, 255]);
     }
 
     #[test]
@@ -430,6 +571,23 @@ mod tests {
         assert_eq!(viewport.height(), 768);
         assert_eq!(viewport.scroll_x(), 0.0);
         assert_eq!(viewport.scroll_y(), 32.5);
+    }
+
+    #[test]
+    fn page_state_runs_scripts_clicks_and_evaluates() {
+        let html = "<!doctype html><body style=\"margin: 0\"><button id=\"b\" style=\"width: 80px; height: 30px\">Go</button><script>document.getElementById('b').addEventListener('click', function () { document.body.setAttribute('data-clicked', 'yes'); });</script></body>";
+        let mut page = new_page(html, "", 200, 120);
+        assert!(page.page_click(40.0, 15.0));
+        assert!(page.page_dump_dom().contains("data-clicked"));
+        assert_eq!(page.page_eval("6 * 7"), "42");
+        assert!(page.page_render().commands.iter().any(|command| {
+            command.tag == DisplayCommandTag::FillPath
+        }));
+        page.page_resize(300, 200);
+        page.page_scroll(0.0, 10.0);
+        assert!(!page.page_render().commands.is_empty());
+        assert!(page.page_title().is_empty());
+        assert!(page.page_describe().is_empty());
     }
 
     #[test]

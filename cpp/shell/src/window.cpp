@@ -116,19 +116,6 @@ TexturePtr create_frame_texture(SDL_Renderer* renderer, std::uint32_t width, std
     return texture;
 }
 
-apricus_ffi::DisplayList render_frame(
-    const std::string& html,
-    const std::string& base_url,
-    const apricus_ffi::ViewportState& viewport) {
-    return apricus_ffi::render_document(
-        rust::Str(html.data(), html.size()),
-        rust::Str(base_url.data(), base_url.size()),
-        viewport.width(),
-        viewport.height(),
-        viewport.scroll_x(),
-        viewport.scroll_y());
-}
-
 }
 
 int run_window(const WindowOptions& options) {
@@ -158,9 +145,14 @@ int run_window(const WindowOptions& options) {
     auto viewport = apricus_ffi::new_viewport_state(options.width, options.height);
     update_window_title(window.get(), *viewport);
 
+    auto page = apricus_ffi::new_page(
+        rust::Str(options.html.data(), options.html.size()),
+        rust::Str(options.base_url.data(), options.base_url.size()),
+        options.width,
+        options.height);
+
     auto renderer = std::make_unique<gfx::Renderer>(options.width, options.height);
-    gfx::PixelBuffer pixels =
-        renderer->render(render_frame(options.html, options.base_url, *viewport));
+    gfx::PixelBuffer pixels = renderer->render(page->page_render());
     TexturePtr texture = create_frame_texture(sdl_renderer.get(), options.width, options.height);
 
     bool texture_dirty = true;
@@ -191,10 +183,19 @@ int run_window(const WindowOptions& options) {
                     }
 
                     viewport->on_resize(new_width, new_height);
+                    page->page_resize(new_width, new_height);
                     renderer = std::make_unique<gfx::Renderer>(new_width, new_height);
                     texture = create_frame_texture(sdl_renderer.get(), new_width, new_height);
                     document_dirty = true;
                     update_window_title(window.get(), *viewport);
+                }
+                break;
+            case SDL_MOUSEBUTTONDOWN:
+                if (event.button.button == SDL_BUTTON_LEFT) {
+                    page->page_click(
+                        static_cast<float>(event.button.x),
+                        static_cast<float>(event.button.y));
+                    document_dirty = true;
                 }
                 break;
             case SDL_MOUSEWHEEL: {
@@ -204,6 +205,7 @@ int run_window(const WindowOptions& options) {
                 }
                 if (delta_y < 0.0F) {
                     viewport->on_scroll(0.0F, -delta_y);
+                    page->page_scroll(0.0F, -delta_y);
                     document_dirty = true;
                     update_window_title(window.get(), *viewport);
                 }
@@ -219,7 +221,7 @@ int run_window(const WindowOptions& options) {
         }
 
         if (document_dirty) {
-            pixels = renderer->render(render_frame(options.html, options.base_url, *viewport));
+            pixels = renderer->render(page->page_render());
             document_dirty = false;
             texture_dirty = true;
         }

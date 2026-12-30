@@ -3,6 +3,7 @@ use apricus_css::parser::parse_inline_style;
 use apricus_css::selector::SelectorList;
 use apricus_css::style::ComputedStyleMap;
 use apricus_css::value::ViewportSize;
+use apricus_core::DisplayList;
 use apricus_dom::{Document, Namespace, NodeId, NodeKind};
 use apricus_layout::LayoutTree;
 use boa_engine::{
@@ -11,7 +12,7 @@ use boa_engine::{
     property::PropertyDescriptor, Context, JsObject, JsResult, JsString, JsValue, NativeFunction,
     Source,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,7 +39,7 @@ struct Host {
     document: Rc<RefCell<Document>>,
     base_url: Option<String>,
     loader: Arc<dyn ResourceLoader>,
-    viewport: ViewportSize,
+    viewport: Rc<Cell<ViewportSize>>,
     layout: Rc<RefCell<Option<Rc<LayoutSnapshot>>>>,
     elements: Rc<RefCell<HashMap<u32, JsObject>>>,
     listeners: Rc<RefCell<HashMap<(u32, String), Vec<JsObject>>>>,
@@ -68,10 +69,11 @@ fn layout_snapshot(host: &Host) -> Rc<LayoutSnapshot> {
 
 fn compute_layout_snapshot(host: &Host) -> LayoutSnapshot {
     let document = host.document.borrow();
+    let viewport = host.viewport.get();
     let mut resolver = apricus_css::style::StyleResolver::new();
-    resolver.viewport = host.viewport;
-    resolver.media.width = host.viewport.width;
-    resolver.media.height = host.viewport.height;
+    resolver.viewport = viewport;
+    resolver.media.width = viewport.width;
+    resolver.media.height = viewport.height;
     resolver.collect_document_styles = false;
     resolver.base_url = host.base_url.clone();
     resolver.document_sheets = crate::load_stylesheets(
@@ -85,9 +87,20 @@ fn compute_layout_snapshot(host: &Host) -> LayoutSnapshot {
         crate::fetch_text(loader.as_ref(), url)
     }));
     let styles = resolver.resolve(&document);
+    let images = crate::load_images(
+        &document,
+        &styles,
+        host.base_url.as_deref(),
+        host.loader.as_ref(),
+    );
     let fonts = apricus_layout::system_fonts();
-    let tree =
-        apricus_layout::compute_layout_with_fonts(&document, &styles, host.viewport, fonts);
+    let tree = apricus_layout::compute_layout_with_resources(
+        &document,
+        &styles,
+        viewport,
+        fonts,
+        &images,
+    );
     LayoutSnapshot { styles, tree }
 }
 
@@ -101,52 +114,195 @@ pub fn execute_scripts(
     loader: Arc<dyn ResourceLoader>,
     viewport: ViewportSize,
 ) -> (Document, ScriptOutcome) {
-    let scripts = collect_scripts(&document, base_url, loader.as_ref());
-    if scripts.is_empty() {
+    if collect_scripts(&document, base_url, loader.as_ref()).is_empty() {
         return (document, ScriptOutcome::default());
     }
+    let mut runtime = ScriptRuntime::new(document, base_url, loader, viewport);
+    runtime.run_document_scripts();
+    let outcome = runtime.outcome();
+    (runtime.into_document(), outcome)
+}
 
-    let shared_document = Rc::new(RefCell::new(document));
-    let host = Host {
-        document: Rc::clone(&shared_document),
-        base_url: base_url.map(str::to_owned),
-        loader,
-        viewport,
-        layout: Rc::new(RefCell::new(None)),
-        elements: Rc::new(RefCell::new(HashMap::new())),
-        listeners: Rc::new(RefCell::new(HashMap::new())),
-        timers: Rc::new(RefCell::new(Vec::new())),
-        onload: Rc::new(RefCell::new(Vec::new())),
-        console: Rc::new(RefCell::new(Vec::new())),
-    };
+pub struct ScriptRuntime {
+    context: Context,
+    host: Host,
+    document: Rc<RefCell<Document>>,
+    scripts: Vec<ScriptSource>,
+    errors: Vec<String>,
+}
 
-    let mut context = Context::default();
-    let mut limits = context.runtime_limits();
-    limits.set_loop_iteration_limit(LOOP_LIMIT);
-    limits.set_recursion_limit(RECURSION_LIMIT);
-    context.set_runtime_limits(limits);
+impl ScriptRuntime {
+    pub fn new(
+        document: Document,
+        base_url: Option<&str>,
+        loader: Arc<dyn ResourceLoader>,
+        viewport: ViewportSize,
+    ) -> Self {
+        let scripts = collect_scripts(&document, base_url, loader.as_ref());
+        let shared_document = Rc::new(RefCell::new(document));
+        let host = Host {
+            document: Rc::clone(&shared_document),
+            base_url: base_url.map(str::to_owned),
+            loader,
+            viewport: Rc::new(Cell::new(viewport)),
+            layout: Rc::new(RefCell::new(None)),
+            elements: Rc::new(RefCell::new(HashMap::new())),
+            listeners: Rc::new(RefCell::new(HashMap::new())),
+            timers: Rc::new(RefCell::new(Vec::new())),
+            onload: Rc::new(RefCell::new(Vec::new())),
+            console: Rc::new(RefCell::new(Vec::new())),
+        };
 
-    let mut outcome = ScriptOutcome::default();
-    if install_globals(&mut context, &host).is_err() {
-        outcome.errors.push("failed to initialize DOM bindings".to_owned());
-    }
+        let mut context = Context::default();
+        let mut limits = context.runtime_limits();
+        limits.set_loop_iteration_limit(LOOP_LIMIT);
+        limits.set_recursion_limit(RECURSION_LIMIT);
+        context.set_runtime_limits(limits);
 
-    for script in scripts {
-        if let Err(error) = context.eval(Source::from_bytes(&script.code)) {
-            outcome.errors.push(format_js_error(&error));
+        let mut errors = Vec::new();
+        if install_globals(&mut context, &host).is_err() {
+            errors.push("failed to initialize DOM bindings".to_owned());
+        }
+        Self {
+            context,
+            host,
+            document: shared_document,
+            scripts,
+            errors,
         }
     }
 
-    run_load_events(&mut context, &host, &mut outcome);
-    run_timers(&mut context, &host, &mut outcome);
+    pub fn run_document_scripts(&mut self) {
+        let scripts = std::mem::take(&mut self.scripts);
+        let ScriptRuntime {
+            context,
+            host,
+            errors,
+            ..
+        } = self;
+        for script in scripts {
+            if let Err(error) = context.eval(Source::from_bytes(&script.code)) {
+                errors.push(format_js_error(&error));
+            }
+        }
+        run_load_events(context, host, errors);
+        run_timers(context, host, errors);
+    }
 
-    outcome.console = host.console.borrow().clone();
-    drop(context);
-    drop(host);
-    let document = Rc::try_unwrap(shared_document)
-        .map(RefCell::into_inner)
-        .unwrap_or_else(|_| Document::new());
-    (document, outcome)
+    pub fn outcome(&self) -> ScriptOutcome {
+        ScriptOutcome {
+            console: self.host.console.borrow().clone(),
+            errors: self.errors.clone(),
+        }
+    }
+
+    pub fn console(&self) -> Vec<String> {
+        self.host.console.borrow().clone()
+    }
+
+    pub fn script_errors(&self) -> &[String] {
+        &self.errors
+    }
+
+    pub fn set_viewport(&mut self, viewport: ViewportSize) {
+        self.host.viewport.set(viewport);
+        self.host.invalidate();
+    }
+
+    pub fn with_document<R>(&self, f: impl FnOnce(&Document) -> R) -> R {
+        f(&self.document.borrow())
+    }
+
+    pub fn title(&self) -> Option<String> {
+        crate::document_title(&self.document.borrow())
+    }
+
+    pub fn paint(&self, scroll_x: f64, scroll_y: f64) -> DisplayList {
+        let snapshot = layout_snapshot(&self.host);
+        let fonts = apricus_layout::system_fonts();
+        apricus_layout::paint_tree_with_scroll(&snapshot.tree, fonts, scroll_x, scroll_y)
+    }
+
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<NodeId> {
+        let snapshot = layout_snapshot(&self.host);
+        let document = self.document.borrow();
+        let mut best: Option<(f64, NodeId)> = None;
+        for layout in snapshot.tree.iter() {
+            let Some(node) = layout.node() else {
+                continue;
+            };
+            if document.element(node).is_none() {
+                continue;
+            }
+            let rect = layout.geometry().border_box;
+            if x < rect.x || y < rect.y || x > rect.right() || y > rect.bottom() {
+                continue;
+            }
+            let area = rect.width * rect.height;
+            if best.is_none_or(|(best_area, _)| area <= best_area) {
+                best = Some((area, node));
+            }
+        }
+        best.map(|(_, node)| node)
+    }
+
+    pub fn dispatch_event_at(&mut self, event_type: &str, x: f64, y: f64) -> bool {
+        let Some(target) = self.hit_test(x, y) else {
+            return false;
+        };
+        let result = dispatch_event_for(target.raw(), event_type, &mut self.context);
+        if let Err(error) = result {
+            self.errors.push(format_js_error(&error));
+        }
+        self.tick();
+        true
+    }
+
+    pub fn eval_script(&mut self, code: &str) -> String {
+        let ScriptRuntime {
+            context,
+            host,
+            errors,
+            ..
+        } = self;
+        let result = match context.eval(Source::from_bytes(code)) {
+            Ok(value) => value
+                .to_string(context)
+                .map(|text| text.to_std_string_escaped())
+                .unwrap_or_else(|_| "undefined".to_owned()),
+            Err(error) => {
+                let message = format_js_error(&error);
+                errors.push(message.clone());
+                format!("Uncaught {message}")
+            }
+        };
+        run_timers(context, host, errors);
+        result
+    }
+
+    pub fn tick(&mut self) {
+        let ScriptRuntime {
+            context,
+            host,
+            errors,
+            ..
+        } = self;
+        run_timers(context, host, errors);
+    }
+
+    pub fn into_document(self) -> Document {
+        let ScriptRuntime {
+            context,
+            host,
+            document,
+            ..
+        } = self;
+        drop(context);
+        drop(host);
+        Rc::try_unwrap(document)
+            .map(RefCell::into_inner)
+            .unwrap_or_else(|_| Document::new())
+    }
 }
 
 fn format_js_error(error: &boa_engine::JsError) -> String {
@@ -1147,23 +1303,23 @@ fn element_focus(this: &JsValue, _args: &[JsValue], context: &mut Context) -> Js
     Ok(JsValue::undefined())
 }
 
-fn run_load_events(context: &mut Context, host: &Host, outcome: &mut ScriptOutcome) {
+fn run_load_events(context: &mut Context, host: &Host, errors: &mut Vec<String>) {
     let events = ["domcontentloaded", "load"];
     for event in events {
         if let Err(error) = dispatch_event_for(WINDOW_LISTENER_KEY, event, context) {
-            outcome.errors.push(format_js_error(&error));
+            errors.push(format_js_error(&error));
         }
     }
     let onload = host.onload.borrow().clone();
     let window = context.global_object().into();
     for callback in onload {
         if let Err(error) = callback.call(&window, &[], context) {
-            outcome.errors.push(format_js_error(&error));
+            errors.push(format_js_error(&error));
         }
     }
 }
 
-fn run_timers(context: &mut Context, host: &Host, outcome: &mut ScriptOutcome) {
+fn run_timers(context: &mut Context, host: &Host, errors: &mut Vec<String>) {
     let mut runs = 0usize;
     while runs < MAX_TIMER_RUNS {
         let next = host.timers.borrow_mut().pop();
@@ -1172,7 +1328,7 @@ fn run_timers(context: &mut Context, host: &Host, outcome: &mut ScriptOutcome) {
         };
         runs += 1;
         if let Err(error) = callback.call(&JsValue::undefined(), &[], context) {
-            outcome.errors.push(format_js_error(&error));
+            errors.push(format_js_error(&error));
         }
     }
 }
@@ -2458,6 +2614,16 @@ fn document_title_set(
             }
             let text = document.create_text(&title);
             document.append_child(existing, text);
+        } else {
+            let head = document
+                .descendants_inclusive(document.root())
+                .find(|node| document.is_html_element_named(*node, "head"));
+            if let Some(head) = head {
+                let title_node = document.create_element("title", Namespace::Html);
+                let text = document.create_text(&title);
+                document.append_child(title_node, text);
+                document.append_child(head, title_node);
+            }
         }
     }
     Ok(JsValue::undefined())
