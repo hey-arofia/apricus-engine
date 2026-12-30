@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 apricus-dom = { path = "../apricus-dom" }
+url = "2"
 rayon = "1"
 
 [dev-dependencies]

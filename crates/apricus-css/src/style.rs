@@ -5,8 +5,8 @@ use crate::computed::{
 };
 use crate::expand::expand_declaration;
 use crate::parser::{
-    media_query_matches, parse_inline_style, serialize_tokens, Declaration, MediaContext, Rule,
-    Stylesheet,
+    media_query_matches, parse_inline_style, serialize_tokens, supports_condition_matches,
+    Declaration, MediaContext, Rule, Stylesheet,
 };
 use crate::properties::SpecValue;
 use crate::selector::{MatchContext, SelectorList, Specificity};
@@ -14,7 +14,7 @@ use crate::tokenizer::{preprocess, Token, TokenKind, Tokenizer};
 use crate::value::{format_px, single_token, trim_tokens, Distance, ViewportSize};
 use apricus_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 const UA_CSS: &str = "head, style, script, title, meta, link { display: none; } html, body, div, p, main, section, article, header, footer, nav, ul, ol, li, h1, h2, h3, h4, h5, h6, table, form, fieldset, blockquote, pre, figure, figcaption, dl, dt, dd, address { display: block; } button, input, select, textarea { display: inline-block; } table { display: table; } thead { display: table-header-group; } tbody { display: table-row-group; } tfoot { display: table-footer-group; } tr { display: table-row; } td, th { display: table-cell; } caption { display: table-caption; } col { display: table-column; } colgroup { display: table-column-group; } input[type=\"hidden\" i] { display: none; } input[type=\"radio\" i], input[type=\"checkbox\" i], input[type=\"reset\" i], input[type=\"button\" i], input[type=\"submit\" i], input[type=\"color\" i], input[type=\"search\" i], select, button { box-sizing: border-box; }";
@@ -101,12 +101,27 @@ struct MatchedDeclaration {
     declaration: Declaration,
 }
 
+pub struct LoadedStylesheet {
+    pub sheet: Stylesheet,
+    pub base_url: Option<String>,
+}
+
 pub struct StyleResolver {
     pub media: MediaContext,
     pub viewport: ViewportSize,
     pub user_sheets: Vec<Stylesheet>,
     pub author_sheets: Vec<Stylesheet>,
+    pub document_sheets: Vec<LoadedStylesheet>,
+    pub collect_document_styles: bool,
+    pub stylesheet_loader: Option<Box<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    pub base_url: Option<String>,
     pub include_user_agent: bool,
+}
+
+struct SheetSource<'a> {
+    media: &'a MediaContext,
+    loader: Option<&'a (dyn Fn(&str) -> Option<String> + Send + Sync)>,
+    visited: HashSet<String>,
 }
 
 impl Default for StyleResolver {
@@ -122,6 +137,10 @@ impl StyleResolver {
             viewport: ViewportSize::default(),
             user_sheets: Vec::new(),
             author_sheets: Vec::new(),
+            document_sheets: Vec::new(),
+            collect_document_styles: true,
+            stylesheet_loader: None,
+            base_url: None,
             include_user_agent: true,
         }
     }
@@ -129,59 +148,101 @@ impl StyleResolver {
     pub fn resolve(&self, document: &Document) -> ComputedStyleMap {
         let mut rules = Vec::new();
         let mut order = 0usize;
+        let loader = self.stylesheet_loader.as_deref();
+        let mut source = SheetSource {
+            media: &self.media,
+            loader,
+            visited: HashSet::new(),
+        };
         if self.include_user_agent {
             collect_sheet_rules(
                 ua_stylesheet(),
                 Origin::UserAgent,
-                &self.media,
+                &mut source,
                 &mut order,
                 &mut rules,
+                self.base_url.as_deref(),
             );
             if document.quirks_mode == QuirksMode::Quirks {
                 collect_sheet_rules(
                     ua_quirks_stylesheet(),
                     Origin::UserAgent,
-                    &self.media,
+                    &mut source,
                     &mut order,
                     &mut rules,
+                    self.base_url.as_deref(),
                 );
             }
             collect_sheet_rules(
                 ua_typography_stylesheet(),
                 Origin::UserAgent,
-                &self.media,
+                &mut source,
                 &mut order,
                 &mut rules,
+                self.base_url.as_deref(),
             );
         }
         for sheet in &self.user_sheets {
-            collect_sheet_rules(sheet, Origin::User, &self.media, &mut order, &mut rules);
+            collect_sheet_rules(
+                sheet,
+                Origin::User,
+                &mut source,
+                &mut order,
+                &mut rules,
+                self.base_url.as_deref(),
+            );
         }
-        for element in document.descendants_inclusive(document.root()) {
-            if !is_style_element(document, element) {
-                continue;
-            }
-            if let Some(media_attr) = document.attribute(element, "media") {
-                if !media_query_matches(media_attr, &self.media) {
+        if self.collect_document_styles {
+            for element in document.descendants_inclusive(document.root()) {
+                if !is_style_element(document, element) {
                     continue;
                 }
-            }
-            if let Some(kind) = document.attribute(element, "type") {
-                if !kind.trim().is_empty() && !kind.trim().eq_ignore_ascii_case("text/css") {
-                    continue;
+                if let Some(media_attr) = document.attribute(element, "media") {
+                    if !media_query_matches(media_attr, &self.media) {
+                        continue;
+                    }
                 }
-            }
-            let mut css = String::new();
-            for node in document.descendants(element) {
-                if let Some(NodeKind::Text(text)) = document.kind(node) {
-                    css.push_str(text);
+                if let Some(kind) = document.attribute(element, "type") {
+                    if !kind.trim().is_empty() && !kind.trim().eq_ignore_ascii_case("text/css") {
+                        continue;
+                    }
                 }
+                let mut css = String::new();
+                for node in document.descendants(element) {
+                    if let Some(NodeKind::Text(text)) = document.kind(node) {
+                        css.push_str(text);
+                    }
+                }
+                let sheet = Stylesheet::parse(&css);
+                collect_sheet_rules(
+                    &sheet,
+                    Origin::Author,
+                    &mut source,
+                    &mut order,
+                    &mut rules,
+                    self.base_url.as_deref(),
+                );
             }
-            let sheet = Stylesheet::parse(&css);
-            collect_sheet_rules(&sheet, Origin::Author, &self.media, &mut order, &mut rules);
+        }
+        for loaded in &self.document_sheets {
+            collect_sheet_rules(
+                &loaded.sheet,
+                Origin::Author,
+                &mut source,
+                &mut order,
+                &mut rules,
+                loaded.base_url.as_deref().or(self.base_url.as_deref()),
+            );
         }
         for sheet in &self.author_sheets {
-            collect_sheet_rules(sheet, Origin::Author, &self.media, &mut order, &mut rules);
+            collect_sheet_rules(
+                sheet,
+                Origin::Author,
+                &mut source,
+                &mut order,
+                &mut rules,
+                self.base_url.as_deref(),
+            );
         }
         let inline_base = order;
         let elements: Vec<(NodeId, usize)> = document
@@ -334,19 +395,21 @@ fn is_style_element(document: &Document, element: NodeId) -> bool {
 fn collect_sheet_rules(
     sheet: &Stylesheet,
     origin: Origin,
-    media: &MediaContext,
+    source: &mut SheetSource<'_>,
     order: &mut usize,
     output: &mut Vec<FlatRule>,
+    base_url: Option<&str>,
 ) {
-    collect_rules(&sheet.rules, origin, media, order, output);
+    collect_rules(&sheet.rules, origin, source, order, output, base_url);
 }
 
 fn collect_rules(
     rules: &[Rule],
     origin: Origin,
-    media: &MediaContext,
+    source: &mut SheetSource<'_>,
     order: &mut usize,
     output: &mut Vec<FlatRule>,
+    base_url: Option<&str>,
 ) {
     for rule in rules {
         match rule {
@@ -369,11 +432,73 @@ fn collect_rules(
                 });
             }
             Rule::Media(nested) => {
-                if media_query_matches(&nested.query, media) {
-                    collect_rules(&nested.rules, origin, media, order, output);
+                if media_query_matches(&nested.query, source.media) {
+                    collect_rules(&nested.rules, origin, source, order, output, base_url);
                 }
             }
-            Rule::Import(_) | Rule::At(_) => {}
+            Rule::Supports(nested) => {
+                if supports_condition_matches(&nested.condition) {
+                    collect_rules(&nested.rules, origin, source, order, output, base_url);
+                }
+            }
+            Rule::Import(import) => {
+                if !import.media.trim().is_empty()
+                    && !media_query_matches(&import.media, source.media)
+                {
+                    continue;
+                }
+                let Some(loader) = source.loader else {
+                    continue;
+                };
+                if source.visited.len() >= 64 {
+                    continue;
+                }
+                let target = join_url(base_url, &import.href);
+                if !source.visited.insert(target.clone()) {
+                    continue;
+                }
+                let Some(css) = loader(&target) else {
+                    continue;
+                };
+                let sheet = Stylesheet::parse(&css);
+                collect_rules(
+                    &sheet.rules,
+                    origin,
+                    source,
+                    order,
+                    output,
+                    Some(&target),
+                );
+            }
+            Rule::At(_) => {}
+        }
+    }
+}
+
+fn join_url(base: Option<&str>, reference: &str) -> String {
+    let reference = reference.trim();
+    if reference.contains("://") || reference.starts_with("data:") {
+        return reference.to_owned();
+    }
+    let Some(base) = base else {
+        return reference.to_owned();
+    };
+    match url::Url::parse(base) {
+        Ok(base_url) => base_url
+            .join(reference)
+            .map(|joined| joined.to_string())
+            .unwrap_or_else(|_| reference.to_owned()),
+        Err(_) => {
+            let base_path = std::path::Path::new(base);
+            let parent = if base_path.is_dir() {
+                base_path
+            } else {
+                base_path.parent().unwrap_or(base_path)
+            };
+            parent
+                .join(reference)
+                .to_string_lossy()
+                .replace('\\', "/")
         }
     }
 }
@@ -909,5 +1034,41 @@ mod tests {
         resolver.media.media_type = "print".to_owned();
         let map = resolver.resolve(&document);
         assert_eq!(map.property(target, "color"), "rgb(0, 128, 0)");
+    }
+
+    #[test]
+    fn supports_vendor_prefixes_and_legacy_properties_work() {
+        let css = "@supports (display: flex) { div { color: green; } } @supports not (made-up-prop: 1) { div { background-color: red; } } @supports (made-up-prop: 1) { div { color: blue; } } div { -webkit-opacity: 0.5; -webkit-border-radius: 4px 8px; display: -webkit-box; word-wrap: break-word; text-decoration: underline; list-style: square; }";
+        let (document, target, _) = document_with_style(css);
+        let map = compute_document_styles(&document);
+        assert_eq!(map.property(target, "color"), "rgb(0, 128, 0)");
+        assert_eq!(map.property(target, "background-color"), "rgb(255, 0, 0)");
+        assert_eq!(map.property(target, "opacity"), "0.5");
+        assert_eq!(map.property(target, "border-top-left-radius"), "4px");
+        assert_eq!(map.property(target, "border-top-right-radius"), "8px");
+        assert_eq!(map.property(target, "display"), "-webkit-box");
+        assert_eq!(map.property(target, "overflow-wrap"), "break-word");
+        assert_eq!(map.property(target, "text-decoration"), "underline");
+        assert_eq!(map.property(target, "list-style-type"), "square");
+    }
+
+    #[test]
+    fn import_rules_load_relative_sheets_and_break_cycles() {
+        let loader = |url: &str| -> Option<String> {
+            match url {
+                "https://example.test/css/theme.css" => Some("div { color: rgb(1, 2, 3); }".to_owned()),
+                "https://example.test/css/loop.css" => {
+                    Some("@import \"loop.css\"; div { width: 9px; }".to_owned())
+                }
+                _ => None,
+            }
+        };
+        let (document, target, _) = document_with_style("@import \"theme.css\"; @import url(\"loop.css\"); div { color: red; }");
+        let mut resolver = StyleResolver::new();
+        resolver.base_url = Some("https://example.test/css/main.css".to_owned());
+        resolver.stylesheet_loader = Some(Box::new(loader));
+        let map = resolver.resolve(&document);
+        assert_eq!(map.property(target, "color"), "rgb(255, 0, 0)");
+        assert_eq!(map.property(target, "width"), "9px");
     }
 }

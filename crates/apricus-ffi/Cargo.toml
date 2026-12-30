@@ -13,6 +13,7 @@ crate-type = ["staticlib", "rlib"]
 apricus-core = { path = "../apricus-core" }
 apricus-css = { path = "../apricus-css" }
 apricus-dom = { path = "../apricus-dom" }
+apricus-engine = { path = "../apricus-engine" }
 apricus-html = { path = "../apricus-html" }
 apricus-layout = { path = "../apricus-layout" }
 cxx = "1.0"

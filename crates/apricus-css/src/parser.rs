@@ -1,5 +1,6 @@
 use crate::selector::SelectorList;
 use crate::tokenizer::{preprocess, Token, TokenKind, Tokenizer};
+use crate::value::trim_tokens;
 
 const MAX_NESTING_DEPTH: usize = 64;
 
@@ -34,8 +35,15 @@ fn collect_imports<'a>(rules: &'a [Rule], output: &mut Vec<&'a ImportRule>) {
 pub enum Rule {
     Style(StyleRule),
     Media(MediaRule),
+    Supports(SupportsRule),
     Import(ImportRule),
     At(AtRule),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SupportsRule {
+    pub condition: String,
+    pub rules: Vec<Rule>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -227,6 +235,21 @@ impl Parser {
                                 self.parse_rule_list(content_start, content_end, depth + 1);
                             rules.push(Rule::Media(MediaRule {
                                 query: prelude,
+                                rules: nested,
+                            }));
+                        } else {
+                            rules.push(Rule::At(AtRule {
+                                name,
+                                prelude,
+                                block: None,
+                            }));
+                        }
+                    } else if name == "supports" {
+                        if let Some((content_start, content_end)) = block {
+                            let nested =
+                                self.parse_rule_list(content_start, content_end, depth + 1);
+                            rules.push(Rule::Supports(SupportsRule {
+                                condition: prelude,
                                 rules: nested,
                             }));
                         } else {
@@ -579,6 +602,147 @@ impl Default for MediaContext {
     }
 }
 
+pub fn supports_condition_matches(condition: &str) -> bool {
+    let source = preprocess(condition);
+    let tokens = Tokenizer::from_preprocessed(source).tokenize();
+    let mut index = 0usize;
+    eval_supports_condition(&tokens, &mut index, 0)
+}
+
+fn eval_supports_condition(tokens: &[Token], index: &mut usize, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    skip_supports_whitespace(tokens, index);
+    if is_supports_ident(tokens, *index, "not") {
+        *index += 1;
+        let value = eval_supports_in_parens(tokens, index, depth + 1);
+        return !value;
+    }
+    let mut result = eval_supports_in_parens(tokens, index, depth);
+    loop {
+        skip_supports_whitespace(tokens, index);
+        if is_supports_ident(tokens, *index, "and") {
+            *index += 1;
+            let next = eval_supports_in_parens(tokens, index, depth);
+            result = result && next;
+        } else if is_supports_ident(tokens, *index, "or") {
+            *index += 1;
+            let next = eval_supports_in_parens(tokens, index, depth);
+            result = result || next;
+        } else {
+            break;
+        }
+    }
+    result
+}
+
+fn skip_supports_whitespace(tokens: &[Token], index: &mut usize) {
+    while matches!(
+        tokens.get(*index).map(|token| &token.kind),
+        Some(TokenKind::Whitespace)
+    ) {
+        *index += 1;
+    }
+}
+
+fn is_supports_ident(tokens: &[Token], index: usize, expected: &str) -> bool {
+    matches!(
+        tokens.get(index).map(|token| &token.kind),
+        Some(TokenKind::Ident(value)) if value.eq_ignore_ascii_case(expected)
+    )
+}
+
+fn eval_supports_in_parens(tokens: &[Token], index: &mut usize, depth: usize) -> bool {
+    skip_supports_whitespace(tokens, index);
+    let Some(token) = tokens.get(*index) else {
+        return false;
+    };
+    if let TokenKind::Function(name) = &token.kind {
+        if name.eq_ignore_ascii_case("selector") {
+            let mut level = 1usize;
+            let mut cursor = *index + 1;
+            while let Some(current) = tokens.get(cursor) {
+                match current.kind {
+                    TokenKind::Function(_) | TokenKind::LeftParen => level += 1,
+                    TokenKind::RightParen => {
+                        level -= 1;
+                        if level == 0 {
+                            *index = cursor + 1;
+                            return true;
+                        }
+                    }
+                    TokenKind::Eof => break,
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            *index = cursor;
+            return false;
+        }
+        *index += 1;
+        return false;
+    }
+    if !matches!(token.kind, TokenKind::LeftParen) {
+        *index += 1;
+        return false;
+    }
+    let inner_start = *index + 1;
+    let mut level = 1usize;
+    let mut cursor = inner_start;
+    let mut inner_end = inner_start;
+    while let Some(current) = tokens.get(cursor) {
+        match current.kind {
+            TokenKind::Function(_) | TokenKind::LeftParen => level += 1,
+            TokenKind::RightParen => {
+                level -= 1;
+                if level == 0 {
+                    inner_end = cursor;
+                    *index = cursor + 1;
+                    break;
+                }
+            }
+            TokenKind::Eof => {
+                inner_end = cursor;
+                *index = cursor;
+                break;
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    let inner = &tokens[inner_start..inner_end];
+    if depth > 32 {
+        return false;
+    }
+    supports_declaration_supported(inner)
+}
+
+fn supports_declaration_supported(tokens: &[Token]) -> bool {
+    let Some(colon) = tokens
+        .iter()
+        .position(|token| matches!(token.kind, TokenKind::Colon))
+    else {
+        return false;
+    };
+    let Some(name_token) = trim_tokens(&tokens[..colon]).first() else {
+        return false;
+    };
+    let TokenKind::Ident(name) = &name_token.kind else {
+        return false;
+    };
+    let value = trim_tokens(&tokens[colon + 1..]).to_vec();
+    let declaration = Declaration {
+        name: name.to_ascii_lowercase(),
+        value: serialize_tokens(&value),
+        tokens: value,
+        important: false,
+        custom: false,
+    };
+    !crate::expand::expand_declaration(&declaration, false, crate::value::ViewportSize::default())
+        .is_empty()
+}
+
 pub fn media_query_matches(query: &str, context: &MediaContext) -> bool {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -780,11 +944,15 @@ mod tests {
             .unwrap();
         assert!(width.important);
         assert_eq!(width.value, "10px");
-        let Rule::At(at) = &sheet.rules[3] else {
+        let Rule::Supports(supports) = &sheet.rules[3] else {
             panic!();
         };
-        assert_eq!(at.name, "supports");
-        assert!(at.block.is_some());
+        assert_eq!(supports.condition, "(display: grid)");
+        assert_eq!(supports.rules.len(), 1);
+        assert!(supports_condition_matches("(display: grid)"));
+        assert!(!supports_condition_matches("(made-up-prop: 1)"));
+        assert!(supports_condition_matches("not (made-up-prop: 1)"));
+        assert!(supports_condition_matches("(display: flex) and (color: red)"));
     }
 
     #[test]

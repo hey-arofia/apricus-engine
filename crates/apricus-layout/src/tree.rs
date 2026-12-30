@@ -52,8 +52,11 @@ impl Display {
             "table-column-group" => Self::TableColumnGroup,
             "table-column" => Self::TableColumn,
             "table-caption" => Self::TableCaption,
-            "flex" => Self::Flex,
-            "inline-flex" => Self::InlineFlex,
+            "flex" | "-webkit-box" | "-ms-flexbox" | "-webkit-flex" | "-moz-box" => {
+                Self::Flex
+            }
+            "inline-flex" | "-webkit-inline-box" | "-ms-inline-flexbox"
+            | "-webkit-inline-flex" | "-moz-inline-box" => Self::InlineFlex,
             "grid" => Self::Grid,
             "inline-grid" => Self::InlineGrid,
             "contents" => Self::Contents,

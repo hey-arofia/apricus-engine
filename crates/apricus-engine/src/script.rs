@@ -1,0 +1,2744 @@
+use crate::{fetch_text, resolve_url, ResourceLoader};
+use apricus_css::parser::parse_inline_style;
+use apricus_css::selector::SelectorList;
+use apricus_css::style::ComputedStyleMap;
+use apricus_css::value::ViewportSize;
+use apricus_dom::{Document, Namespace, NodeId, NodeKind};
+use apricus_layout::LayoutTree;
+use boa_engine::{
+    js_string, native_function::NativeFunctionPointer, object::builtins::JsArray,
+    object::FunctionObjectBuilder, object::ObjectInitializer, property::Attribute as JsAttribute,
+    property::PropertyDescriptor, Context, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    Source,
+};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+const LOOP_LIMIT: u64 = 10_000_000;
+const RECURSION_LIMIT: usize = 256;
+const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TIMER_RUNS: usize = 1024;
+const WINDOW_LISTENER_KEY: u32 = u32::MAX;
+
+#[derive(Default)]
+pub struct ScriptOutcome {
+    pub console: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+struct LayoutSnapshot {
+    styles: ComputedStyleMap,
+    tree: LayoutTree,
+}
+
+#[derive(Clone)]
+struct Host {
+    document: Rc<RefCell<Document>>,
+    base_url: Option<String>,
+    loader: Arc<dyn ResourceLoader>,
+    viewport: ViewportSize,
+    layout: Rc<RefCell<Option<Rc<LayoutSnapshot>>>>,
+    elements: Rc<RefCell<HashMap<u32, JsObject>>>,
+    listeners: Rc<RefCell<HashMap<(u32, String), Vec<JsObject>>>>,
+    timers: Rc<RefCell<Vec<JsObject>>>,
+    onload: Rc<RefCell<Vec<JsObject>>>,
+    console: Rc<RefCell<Vec<String>>>,
+}
+
+impl Host {
+    fn from_context(context: &Context) -> Option<Host> {
+        context.get_data::<Host>().cloned()
+    }
+
+    fn invalidate(&self) {
+        self.layout.borrow_mut().take();
+    }
+}
+
+fn layout_snapshot(host: &Host) -> Rc<LayoutSnapshot> {
+    if let Some(snapshot) = host.layout.borrow().as_ref() {
+        return Rc::clone(snapshot);
+    }
+    let snapshot = Rc::new(compute_layout_snapshot(host));
+    *host.layout.borrow_mut() = Some(Rc::clone(&snapshot));
+    snapshot
+}
+
+fn compute_layout_snapshot(host: &Host) -> LayoutSnapshot {
+    let document = host.document.borrow();
+    let mut resolver = apricus_css::style::StyleResolver::new();
+    resolver.viewport = host.viewport;
+    resolver.media.width = host.viewport.width;
+    resolver.media.height = host.viewport.height;
+    resolver.collect_document_styles = false;
+    resolver.base_url = host.base_url.clone();
+    resolver.document_sheets = crate::load_stylesheets(
+        &document,
+        host.base_url.as_deref(),
+        host.loader.as_ref(),
+        &resolver.media,
+    );
+    let loader = Arc::clone(&host.loader);
+    resolver.stylesheet_loader = Some(Box::new(move |url: &str| {
+        crate::fetch_text(loader.as_ref(), url)
+    }));
+    let styles = resolver.resolve(&document);
+    let fonts = apricus_layout::system_fonts();
+    let tree =
+        apricus_layout::compute_layout_with_fonts(&document, &styles, host.viewport, fonts);
+    LayoutSnapshot { styles, tree }
+}
+
+struct ScriptSource {
+    code: String,
+}
+
+pub fn execute_scripts(
+    document: Document,
+    base_url: Option<&str>,
+    loader: Arc<dyn ResourceLoader>,
+    viewport: ViewportSize,
+) -> (Document, ScriptOutcome) {
+    let scripts = collect_scripts(&document, base_url, loader.as_ref());
+    if scripts.is_empty() {
+        return (document, ScriptOutcome::default());
+    }
+
+    let shared_document = Rc::new(RefCell::new(document));
+    let host = Host {
+        document: Rc::clone(&shared_document),
+        base_url: base_url.map(str::to_owned),
+        loader,
+        viewport,
+        layout: Rc::new(RefCell::new(None)),
+        elements: Rc::new(RefCell::new(HashMap::new())),
+        listeners: Rc::new(RefCell::new(HashMap::new())),
+        timers: Rc::new(RefCell::new(Vec::new())),
+        onload: Rc::new(RefCell::new(Vec::new())),
+        console: Rc::new(RefCell::new(Vec::new())),
+    };
+
+    let mut context = Context::default();
+    let mut limits = context.runtime_limits();
+    limits.set_loop_iteration_limit(LOOP_LIMIT);
+    limits.set_recursion_limit(RECURSION_LIMIT);
+    context.set_runtime_limits(limits);
+
+    let mut outcome = ScriptOutcome::default();
+    if install_globals(&mut context, &host).is_err() {
+        outcome.errors.push("failed to initialize DOM bindings".to_owned());
+    }
+
+    for script in scripts {
+        if let Err(error) = context.eval(Source::from_bytes(&script.code)) {
+            outcome.errors.push(format_js_error(&error));
+        }
+    }
+
+    run_load_events(&mut context, &host, &mut outcome);
+    run_timers(&mut context, &host, &mut outcome);
+
+    outcome.console = host.console.borrow().clone();
+    drop(context);
+    drop(host);
+    let document = Rc::try_unwrap(shared_document)
+        .map(RefCell::into_inner)
+        .unwrap_or_else(|_| Document::new());
+    (document, outcome)
+}
+
+fn format_js_error(error: &boa_engine::JsError) -> String {
+    error.to_string()
+}
+
+fn collect_scripts(
+    document: &Document,
+    base_url: Option<&str>,
+    loader: &dyn ResourceLoader,
+) -> Vec<ScriptSource> {
+    let mut scripts = Vec::new();
+    for node in document.descendants_inclusive(document.root()) {
+        let Some(element) = document.element(node) else {
+            continue;
+        };
+        if element.namespace != Namespace::Html {
+            continue;
+        }
+        if !document.resolve(element.name).eq_ignore_ascii_case("script") {
+            continue;
+        }
+        if let Some(kind) = document.attribute(node, "type") {
+            let lower = kind.trim().to_ascii_lowercase();
+            if !lower.is_empty()
+                && !matches!(
+                    lower.as_str(),
+                    "text/javascript"
+                        | "application/javascript"
+                        | "application/x-javascript"
+                        | "text/ecmascript"
+                        | "application/ecmascript"
+                        | "text/jscript"
+                        | "text/livescript"
+                )
+            {
+                continue;
+            }
+        }
+        if let Some(src) = document.attribute(node, "src") {
+            if src.trim().is_empty() {
+                continue;
+            }
+            let url = resolve_url(base_url, src);
+            if let Some(code) = fetch_text(loader, &url) {
+                if code.len() <= MAX_SCRIPT_BYTES {
+                    scripts.push(ScriptSource { code });
+                }
+            }
+            continue;
+        }
+        let mut code = String::new();
+        for child in document.descendants(node) {
+            if let Some(NodeKind::Text(text)) = document.kind(child) {
+                code.push_str(text);
+            }
+        }
+        if !code.trim().is_empty() && code.len() <= MAX_SCRIPT_BYTES {
+            scripts.push(ScriptSource { code });
+        }
+    }
+    scripts
+}
+
+fn install_globals(context: &mut Context, host: &Host) -> JsResult<()> {
+    context.insert_data(host.clone());
+    let window = context.global_object();
+    window.set(js_string!("window"), window.clone(), false, context)?;
+    window.set(js_string!("self"), window.clone(), false, context)?;
+    window.set(js_string!("top"), window.clone(), false, context)?;
+    window.set(js_string!("parent"), window.clone(), false, context)?;
+
+    let document_object = build_document_object(context)?;
+    window.set(js_string!("document"), document_object, false, context)?;
+
+    let console = ObjectInitializer::new(context)
+        .function(NativeFunction::from_fn_ptr(console_log), js_string!("log"), 1)
+        .function(NativeFunction::from_fn_ptr(console_log), js_string!("info"), 1)
+        .function(NativeFunction::from_fn_ptr(console_log), js_string!("warn"), 1)
+        .function(NativeFunction::from_fn_ptr(console_log), js_string!("error"), 1)
+        .function(NativeFunction::from_fn_ptr(console_log), js_string!("debug"), 1)
+        .build();
+    window.set(js_string!("console"), console, false, context)?;
+
+    context.register_global_callable(
+        js_string!("setTimeout"),
+        2,
+        NativeFunction::from_fn_ptr(set_timeout),
+    )?;
+    context.register_global_callable(
+        js_string!("setInterval"),
+        2,
+        NativeFunction::from_fn_ptr(set_timeout),
+    )?;
+    context.register_global_callable(
+        js_string!("requestAnimationFrame"),
+        1,
+        NativeFunction::from_fn_ptr(set_timeout),
+    )?;
+    context.register_global_callable(
+        js_string!("clearTimeout"),
+        1,
+        NativeFunction::from_fn_ptr(noop_function),
+    )?;
+    context.register_global_callable(
+        js_string!("clearInterval"),
+        1,
+        NativeFunction::from_fn_ptr(noop_function),
+    )?;
+    context.register_global_callable(
+        js_string!("alert"),
+        1,
+        NativeFunction::from_fn_ptr(noop_function),
+    )?;
+    context.register_global_callable(
+        js_string!("addEventListener"),
+        2,
+        NativeFunction::from_fn_ptr(window_add_event_listener),
+    )?;
+    context.register_global_callable(
+        js_string!("removeEventListener"),
+        2,
+        NativeFunction::from_fn_ptr(noop_function),
+    )?;
+    context.register_global_callable(
+        js_string!("encodeURIComponent"),
+        1,
+        NativeFunction::from_fn_ptr(encode_uri_component),
+    )?;
+    context.register_global_callable(
+        js_string!("decodeURIComponent"),
+        1,
+        NativeFunction::from_fn_ptr(decode_uri_component),
+    )?;
+    context.register_global_callable(
+        js_string!("getComputedStyle"),
+        1,
+        NativeFunction::from_fn_ptr(get_computed_style),
+    )?;
+
+    let location = ObjectInitializer::new(context)
+        .property(
+            js_string!("href"),
+            JsString::from(host.base_url.clone().unwrap_or_default()),
+            JsAttribute::all(),
+        )
+        .property(
+            js_string!("protocol"),
+            JsString::from(protocol_of(host.base_url.as_deref())),
+            JsAttribute::all(),
+        )
+        .build();
+    window.set(js_string!("location"), location, false, context)?;
+    define_accessor(
+        &window,
+        "onload",
+        window_onload_get,
+        Some(window_onload_set),
+        context,
+    )?;
+    Ok(())
+}
+
+fn protocol_of(base: Option<&str>) -> String {
+    let Some(base) = base else {
+        return "file:".to_owned();
+    };
+    match base.find("://") {
+        Some(index) => format!("{}:", &base[..index]),
+        None => "file:".to_owned(),
+    }
+}
+
+fn build_document_object(context: &mut Context) -> JsResult<JsObject> {
+    let object = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(document_get_element_by_id),
+            js_string!("getElementById"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_get_elements_by_tag_name),
+            js_string!("getElementsByTagName"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_get_elements_by_class_name),
+            js_string!("getElementsByClassName"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_query_selector),
+            js_string!("querySelector"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_query_selector_all),
+            js_string!("querySelectorAll"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_create_element),
+            js_string!("createElement"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_create_text_node),
+            js_string!("createTextNode"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_create_comment),
+            js_string!("createComment"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_add_event_listener),
+            js_string!("addEventListener"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(noop_function),
+            js_string!("removeEventListener"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(dispatch_event),
+            js_string!("dispatchEvent"),
+            1,
+        )
+        .build();
+    let root = Host::from_context(context).and_then(|host| {
+        let document = host.document.borrow();
+        let root = document.root();
+        Some(root.raw())
+    });
+    if let Some(raw) = root {
+        set_node_marker(&object, raw, context)?;
+    }
+    define_accessor(
+        &object,
+        "documentElement",
+        document_element_get,
+        None,
+        context,
+    )?;
+    define_accessor(&object, "head", document_head_get, None, context)?;
+    define_accessor(&object, "body", document_body_get, Some(document_body_set), context)?;
+    define_accessor(&object, "title", document_title_get, Some(document_title_set), context)?;
+    define_accessor(&object, "readyState", document_ready_state_get, None, context)?;
+    define_accessor(
+        &object,
+        "defaultView",
+        document_default_view_get,
+        None,
+        context,
+    )?;
+    Ok(object)
+}
+
+fn set_node_marker(object: &JsObject, raw: u32, context: &mut Context) -> JsResult<()> {
+    object.define_property_or_throw(
+        js_string!("__apricus_node"),
+        PropertyDescriptor::builder()
+            .value(JsValue::from(raw))
+            .writable(false)
+            .enumerable(false)
+            .configurable(false)
+            .build(),
+        context,
+    )?;
+    Ok(())
+}
+
+fn node_raw_from_object(object: &JsObject, context: &mut Context) -> Option<u32> {
+    let value = object.get(js_string!("__apricus_node"), context).ok()?;
+    value.as_number().map(|raw| raw as u32)
+}
+
+fn node_raw_from_this(this: &JsValue, context: &mut Context) -> Option<u32> {
+    this.as_object()
+        .and_then(|object| node_raw_from_object(&object, context))
+}
+
+fn define_accessor(
+    object: &JsObject,
+    name: &str,
+    getter: NativeFunctionPointer,
+    setter: Option<NativeFunctionPointer>,
+    context: &mut Context,
+) -> JsResult<()> {
+    let get = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(getter))
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+    let mut builder = PropertyDescriptor::builder()
+        .get(get)
+        .enumerable(true)
+        .configurable(true);
+    if let Some(setter) = setter {
+        let set = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(setter))
+            .name(JsString::from(name))
+            .length(1)
+            .build();
+        builder = builder.set(set);
+    }
+    object.define_property_or_throw(JsString::from(name), builder.build(), context)?;
+    Ok(())
+}
+
+fn wrap_node(node: NodeId, context: &mut Context) -> JsValue {
+    let Some(host) = Host::from_context(context) else {
+        return JsValue::undefined();
+    };
+    if let Some(existing) = host.elements.borrow().get(&node.raw()) {
+        return existing.clone().into();
+    }
+    let Ok(object) = build_node_object(node, context) else {
+        return JsValue::undefined();
+    };
+    host.elements.borrow_mut().insert(node.raw(), object.clone());
+    object.into()
+}
+
+fn build_node_object(node: NodeId, context: &mut Context) -> JsResult<JsObject> {
+    let object = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(node_append_child),
+            js_string!("appendChild"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(node_remove_child),
+            js_string!("removeChild"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(node_insert_before),
+            js_string!("insertBefore"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(node_replace_child),
+            js_string!("replaceChild"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(node_remove),
+            js_string!("remove"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(node_clone_node),
+            js_string!("cloneNode"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_get_attribute),
+            js_string!("getAttribute"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_set_attribute),
+            js_string!("setAttribute"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_remove_attribute),
+            js_string!("removeAttribute"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_has_attribute),
+            js_string!("hasAttribute"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_add_event_listener),
+            js_string!("addEventListener"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(noop_function),
+            js_string!("removeEventListener"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(dispatch_event),
+            js_string!("dispatchEvent"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_click),
+            js_string!("click"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_focus),
+            js_string!("focus"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_focus),
+            js_string!("blur"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_query_selector),
+            js_string!("querySelector"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_query_selector_all),
+            js_string!("querySelectorAll"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_get_bounding_client_rect),
+            js_string!("getBoundingClientRect"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_get_client_rects),
+            js_string!("getClientRects"),
+            0,
+        )
+        .build();
+    set_node_marker(&object, node.raw(), context)?;
+    define_accessor(&object, "offsetWidth", offset_width_get, None, context)?;
+    define_accessor(&object, "offsetHeight", offset_height_get, None, context)?;
+    define_accessor(&object, "offsetLeft", offset_left_get, None, context)?;
+    define_accessor(&object, "offsetTop", offset_top_get, None, context)?;
+    define_accessor(&object, "clientWidth", client_width_get, None, context)?;
+    define_accessor(&object, "clientHeight", client_height_get, None, context)?;
+    define_accessor(&object, "clientLeft", client_left_get, None, context)?;
+    define_accessor(&object, "clientTop", client_top_get, None, context)?;
+    define_accessor(&object, "scrollWidth", scroll_width_get, None, context)?;
+    define_accessor(&object, "scrollHeight", scroll_height_get, None, context)?;
+    define_accessor(&object, "offsetParent", offset_parent_get, None, context)?;
+    define_accessor(&object, "nodeType", node_type_get, None, context)?;
+    define_accessor(&object, "nodeName", node_name_get, None, context)?;
+    define_accessor(&object, "tagName", tag_name_get, None, context)?;
+    define_accessor(&object, "id", id_get, Some(id_set), context)?;
+    define_accessor(
+        &object,
+        "className",
+        class_name_get,
+        Some(class_name_set),
+        context,
+    )?;
+    define_accessor(
+        &object,
+        "classList",
+        class_list_get,
+        None,
+        context,
+    )?;
+    define_accessor(
+        &object,
+        "textContent",
+        text_content_get,
+        Some(text_content_set),
+        context,
+    )?;
+    define_accessor(
+        &object,
+        "innerText",
+        text_content_get,
+        Some(text_content_set),
+        context,
+    )?;
+    define_accessor(
+        &object,
+        "innerHTML",
+        inner_html_get,
+        Some(inner_html_set),
+        context,
+    )?;
+    define_accessor(&object, "outerHTML", outer_html_get, None, context)?;
+    define_accessor(&object, "value", value_get, Some(value_set), context)?;
+    define_accessor(&object, "checked", checked_get, Some(checked_set), context)?;
+    define_accessor(&object, "disabled", disabled_get, Some(disabled_set), context)?;
+    define_accessor(&object, "href", attribute_get_href, Some(href_set), context)?;
+    define_accessor(&object, "src", attribute_get_src, Some(src_set), context)?;
+    define_accessor(&object, "type", attribute_get_type, Some(type_set), context)?;
+    define_accessor(&object, "title", attribute_get_title, Some(title_set), context)?;
+    define_accessor(&object, "alt", attribute_get_alt, Some(alt_set), context)?;
+    define_accessor(&object, "name", attribute_get_name, Some(name_set), context)?;
+    define_accessor(
+        &object,
+        "placeholder",
+        attribute_get_placeholder,
+        Some(placeholder_set),
+        context,
+    )?;
+    define_accessor(&object, "style", style_get, None, context)?;
+    define_accessor(&object, "children", children_get, None, context)?;
+    define_accessor(&object, "childNodes", child_nodes_get, None, context)?;
+    define_accessor(&object, "parentNode", parent_node_get, None, context)?;
+    define_accessor(&object, "parentElement", parent_node_get, None, context)?;
+    define_accessor(&object, "firstChild", first_child_get, None, context)?;
+    define_accessor(&object, "lastChild", last_child_get, None, context)?;
+    define_accessor(&object, "nextSibling", next_sibling_get, None, context)?;
+    define_accessor(
+        &object,
+        "previousSibling",
+        previous_sibling_get,
+        None,
+        context,
+    )?;
+    define_accessor(&object, "nextElementSibling", next_sibling_get, None, context)?;
+    define_accessor(
+        &object,
+        "previousElementSibling",
+        previous_sibling_get,
+        None,
+        context,
+    )?;
+    define_accessor(&object, "ownerDocument", document_default_view_get, None, context)?;
+    define_accessor(&object, "hidden", hidden_get, None, context)?;
+    Ok(object)
+}
+
+fn arg_string(args: &[JsValue], index: usize, context: &mut Context) -> Option<String> {
+    let value = args.get(index)?;
+    if value.is_null_or_undefined() {
+        return None;
+    }
+    value
+        .to_string(context)
+        .ok()
+        .map(|text| text.to_std_string_escaped())
+}
+
+fn node_kind_of(raw: u32, host: &Host) -> Option<NodeKind> {
+    let document = host.document.borrow();
+    let node = NodeId(raw);
+    if !document.contains(node) {
+        return None;
+    }
+    document.kind(node).cloned()
+}
+
+fn attr_of(raw: u32, name: &str, host: &Host) -> Option<String> {
+    let document = host.document.borrow();
+    document.attribute(NodeId(raw), name).map(str::to_owned)
+}
+
+fn set_attr_of(raw: u32, name: &str, value: &str, host: &Host) {
+    host.invalidate();
+    let mut document = host.document.borrow_mut();
+    let node = NodeId(raw);
+    if document.element(node).is_some() {
+        document.set_attribute(node, name, value);
+    }
+}
+
+fn remove_attr_of(raw: u32, name: &str, host: &Host) {
+    host.invalidate();
+    let node = NodeId(raw);
+    let matched: Vec<bool> = {
+        let document = host.document.borrow();
+        document
+            .element(node)
+            .map(|element| {
+                element
+                    .attributes
+                    .iter()
+                    .map(|attribute| {
+                        attribute.namespace == Namespace::None
+                            && document.resolve(attribute.name) == name
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut document = host.document.borrow_mut();
+    if let Some(element) = document.element_mut(node) {
+        let mut index = 0usize;
+        element.attributes.retain(|_| {
+            let keep = !matched[index];
+            index += 1;
+            keep
+        });
+    }
+}
+
+fn has_attr_of(raw: u32, name: &str, host: &Host) -> bool {
+    let document = host.document.borrow();
+    document.attribute(NodeId(raw), name).is_some()
+}
+
+fn text_content_of(node: NodeId, document: &Document) -> String {
+    let mut output = String::new();
+    match document.kind(node) {
+        Some(NodeKind::Text(text)) | Some(NodeKind::Comment(text)) => output.push_str(text),
+        Some(NodeKind::Element(_)) | Some(NodeKind::Document) | Some(NodeKind::DocumentFragment) => {
+            for child in document.descendants(node) {
+                if let Some(NodeKind::Text(text)) = document.kind(child) {
+                    output.push_str(text);
+                }
+            }
+        }
+        _ => {}
+    }
+    output
+}
+
+fn escape_html(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            _ => output.push(character),
+        }
+    }
+    output
+}
+
+fn is_void_element(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn serialize_children(node: NodeId, document: &Document, output: &mut String) {
+    for child in document.children(node) {
+        serialize_node(child, document, output);
+    }
+}
+
+fn serialize_node(node: NodeId, document: &Document, output: &mut String) {
+    match document.kind(node) {
+        Some(NodeKind::Element(element)) => {
+            let name = document.resolve(element.name);
+            output.push('<');
+            output.push_str(name);
+            for attribute in &element.attributes {
+                if attribute.namespace != Namespace::None {
+                    continue;
+                }
+                output.push(' ');
+                output.push_str(document.resolve(attribute.name));
+                output.push_str("=\"");
+                output.push_str(&escape_html(&attribute.value));
+                output.push('"');
+            }
+            output.push('>');
+            if !is_void_element(&name.to_ascii_lowercase()) {
+                serialize_children(node, document, output);
+                output.push_str("</");
+                output.push_str(name);
+                output.push('>');
+            }
+        }
+        Some(NodeKind::Text(text)) => output.push_str(&escape_html(text)),
+        Some(NodeKind::Comment(text)) => {
+            output.push_str("<!--");
+            output.push_str(text);
+            output.push_str("-->");
+        }
+        Some(NodeKind::DocumentType(doctype)) => {
+            output.push_str("<!DOCTYPE ");
+            output.push_str(doctype.name.as_deref().unwrap_or("html"));
+            output.push('>');
+        }
+        _ => serialize_children(node, document, output),
+    }
+}
+
+fn inner_html_of(raw: u32, host: &Host) -> String {
+    let document = host.document.borrow();
+    let node = NodeId(raw);
+    let mut output = String::new();
+    serialize_children(node, &document, &mut output);
+    output
+}
+
+fn import_node(
+    source: &Document,
+    source_node: NodeId,
+    target: &mut Document,
+    parent: NodeId,
+) -> Option<NodeId> {
+    let new_node = match source.kind(source_node)? {
+        NodeKind::Element(element) => {
+            let name = source.resolve(element.name).to_owned();
+            let created = target.create_element(&name, element.namespace);
+            for attribute in &element.attributes {
+                let attr_name = source.resolve(attribute.name);
+                if attribute.namespace == Namespace::None {
+                    target.set_attribute(created, attr_name, &attribute.value);
+                } else {
+                    let symbol = target.intern(attr_name);
+                    target.set_attribute_with_namespace(
+                        created,
+                        symbol,
+                        attribute.namespace,
+                        &attribute.value,
+                    );
+                }
+            }
+            created
+        }
+        NodeKind::Text(text) => target.create_text(text),
+        NodeKind::Comment(text) => target.create_comment(text),
+        NodeKind::DocumentType(doctype) => target.create_doctype(doctype.clone()),
+        NodeKind::ProcessingInstruction { target: name, data } => {
+            target.create_processing_instruction(name, data)
+        }
+        NodeKind::DocumentFragment => target.create_document_fragment(),
+        NodeKind::Document => return None,
+    };
+    target.append_child(parent, new_node);
+    if let NodeKind::Element(_) = source.kind(source_node)? {
+        for child in source.children(source_node) {
+            import_node(source, child, target, new_node);
+        }
+    }
+    Some(new_node)
+}
+
+fn clone_subtree(source_node: NodeId, document: &mut Document, deep: bool) -> Option<NodeId> {
+    let kind = document.kind(source_node)?.clone();
+    let new_node = match &kind {
+        NodeKind::Element(element) => {
+            let name = document.resolve(element.name).to_owned();
+            let created = document.create_element(&name, element.namespace);
+            for attribute in &element.attributes {
+                let attr_name = document.resolve(attribute.name).to_owned();
+                if attribute.namespace == Namespace::None {
+                    document.set_attribute(created, &attr_name, &attribute.value);
+                } else {
+                    let symbol = document.intern(&attr_name);
+                    document.set_attribute_with_namespace(
+                        created,
+                        symbol,
+                        attribute.namespace,
+                        &attribute.value,
+                    );
+                }
+            }
+            if deep {
+                let children: Vec<NodeId> = document.children(source_node).collect();
+                for child in children {
+                    if let Some(copied) = clone_subtree(child, document, true) {
+                        document.append_child(created, copied);
+                    }
+                }
+            }
+            created
+        }
+        NodeKind::Text(text) => document.create_text(text),
+        NodeKind::Comment(text) => document.create_comment(text),
+        _ => return None,
+    };
+    Some(new_node)
+}
+
+fn element_children_of(raw: u32, host: &Host) -> Vec<NodeId> {
+    let document = host.document.borrow();
+    let node = NodeId(raw);
+    if !document.contains(node) {
+        return Vec::new();
+    }
+    document
+        .children(node)
+        .filter(|child| matches!(document.kind(*child), Some(NodeKind::Element(_))))
+        .collect()
+}
+
+fn all_children_of(raw: u32, host: &Host) -> Vec<NodeId> {
+    let document = host.document.borrow();
+    let node = NodeId(raw);
+    if !document.contains(node) {
+        return Vec::new();
+    }
+    document.children(node).collect()
+}
+
+fn find_element(document: &Document, root: NodeId, id: &str) -> Option<NodeId> {
+    document.descendants(root).find(|node| {
+        document
+            .element(*node)
+            .is_some_and(|_| document.attribute(*node, "id") == Some(id))
+    })
+}
+
+fn find_by_tag(document: &Document, root: NodeId, name: &str) -> Vec<NodeId> {
+    let lower = name.to_ascii_lowercase();
+    document
+        .descendants(root)
+        .filter(|node| {
+            document.element(*node).is_some_and(|element| {
+                let local = document.resolve(element.name);
+                lower == "*" || local.eq_ignore_ascii_case(&lower)
+            })
+        })
+        .collect()
+}
+
+fn find_by_class(document: &Document, root: NodeId, names: &str) -> Vec<NodeId> {
+    let wanted: Vec<&str> = names.split_ascii_whitespace().collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    document
+        .descendants(root)
+        .filter(|node| {
+            if document.element(*node).is_none() {
+                return false;
+            }
+            let Some(class) = document.attribute(*node, "class") else {
+                return false;
+            };
+            let classes: Vec<&str> = class.split_ascii_whitespace().collect();
+            wanted.iter().all(|want| classes.contains(want))
+        })
+        .collect()
+}
+
+fn find_by_selector(document: &Document, root: NodeId, selector: &str) -> Vec<NodeId> {
+    let Ok(list) = SelectorList::parse(selector) else {
+        return Vec::new();
+    };
+    document
+        .descendants(root)
+        .filter(|node| {
+            document.element(*node).is_some() && list.matches(document, *node)
+        })
+        .collect()
+}
+
+fn wrap_nodes(nodes: &[NodeId], context: &mut Context) -> JsValue {
+    let values: Vec<JsValue> = nodes.iter().map(|node| wrap_node(*node, context)).collect();
+    JsArray::from_iter(values, context).into()
+}
+
+fn noop_function(
+    _this: &JsValue,
+    _args: &[JsValue],
+    _context: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(JsValue::undefined())
+}
+
+fn console_log(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let host = Host::from_context(context);
+    let mut parts = Vec::new();
+    for argument in args {
+        let text = argument
+            .to_string(context)
+            .map(|text| text.to_std_string_escaped())
+            .unwrap_or_else(|_| "[unprintable]".to_owned());
+        parts.push(text);
+    }
+    if let Some(host) = host {
+        host.console.borrow_mut().push(parts.join(" "));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn set_timeout(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Some(callback) = args.first().and_then(|value| value.as_object()) {
+        if let Some(host) = Host::from_context(context) {
+            host.timers.borrow_mut().push(callback);
+        }
+    }
+    Ok(JsValue::from(0))
+}
+
+fn window_add_event_listener(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    add_listener(WINDOW_LISTENER_KEY, args, context)?;
+    Ok(JsValue::undefined())
+}
+
+fn add_listener(key: u32, args: &[JsValue], context: &mut Context) -> JsResult<()> {
+    let Some(event_type) = arg_string(args, 0, context) else {
+        return Ok(());
+    };
+    let Some(callback) = args.get(1).and_then(|value| value.as_object()) else {
+        return Ok(());
+    };
+    if let Some(host) = Host::from_context(context) {
+        host.listeners
+            .borrow_mut()
+            .entry((key, event_type.to_ascii_lowercase()))
+            .or_default()
+            .push(callback);
+    }
+    Ok(())
+}
+
+fn element_add_event_listener(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let key = node_raw_from_this(this, context).unwrap_or(WINDOW_LISTENER_KEY);
+    add_listener(key, args, context)?;
+    Ok(JsValue::undefined())
+}
+
+fn dispatch_event_for(
+    key: u32,
+    event_type: &str,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::from(false));
+    };
+    let listeners = host
+        .listeners
+        .borrow()
+        .get(&(key, event_type.to_ascii_lowercase()))
+        .cloned()
+        .unwrap_or_default();
+    let target = if key == WINDOW_LISTENER_KEY {
+        context.global_object().into()
+    } else {
+        wrap_node(NodeId(key), context)
+    };
+    let event = ObjectInitializer::new(context)
+        .property(
+            js_string!("type"),
+            JsString::from(event_type),
+            JsAttribute::all(),
+        )
+        .property(js_string!("target"), target.clone(), JsAttribute::all())
+        .property(js_string!("currentTarget"), target.clone(), JsAttribute::all())
+        .function(
+            NativeFunction::from_fn_ptr(noop_function),
+            js_string!("preventDefault"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(noop_function),
+            js_string!("stopPropagation"),
+            0,
+        )
+        .build();
+    for listener in listeners {
+        let _ = listener.call(&target, &[event.clone().into()], context);
+    }
+    Ok(JsValue::from(true))
+}
+
+fn dispatch_event(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let key = node_raw_from_this(this, context).unwrap_or(WINDOW_LISTENER_KEY);
+    let event_type = args
+        .first()
+        .and_then(|value| value.as_object())
+        .and_then(|object| object.get(js_string!("type"), context).ok())
+        .and_then(|value| value.as_string())
+        .map(|text| text.to_std_string_escaped())
+        .or_else(|| arg_string(args, 0, context))
+        .unwrap_or_else(|| "event".to_owned());
+    dispatch_event_for(key, &event_type, context)
+}
+
+fn element_click(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let key = node_raw_from_this(this, context).unwrap_or(WINDOW_LISTENER_KEY);
+    let clicked = dispatch_event_for(key, "click", context)?;
+    let _ = clicked;
+    Ok(JsValue::undefined())
+}
+
+fn element_focus(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let key = node_raw_from_this(this, context).unwrap_or(WINDOW_LISTENER_KEY);
+    if key != WINDOW_LISTENER_KEY {
+        let _ = dispatch_event_for(key, "focus", context);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn run_load_events(context: &mut Context, host: &Host, outcome: &mut ScriptOutcome) {
+    let events = ["domcontentloaded", "load"];
+    for event in events {
+        if let Err(error) = dispatch_event_for(WINDOW_LISTENER_KEY, event, context) {
+            outcome.errors.push(format_js_error(&error));
+        }
+    }
+    let onload = host.onload.borrow().clone();
+    let window = context.global_object().into();
+    for callback in onload {
+        if let Err(error) = callback.call(&window, &[], context) {
+            outcome.errors.push(format_js_error(&error));
+        }
+    }
+}
+
+fn run_timers(context: &mut Context, host: &Host, outcome: &mut ScriptOutcome) {
+    let mut runs = 0usize;
+    while runs < MAX_TIMER_RUNS {
+        let next = host.timers.borrow_mut().pop();
+        let Some(callback) = next else {
+            break;
+        };
+        runs += 1;
+        if let Err(error) = callback.call(&JsValue::undefined(), &[], context) {
+            outcome.errors.push(format_js_error(&error));
+        }
+    }
+}
+
+fn window_onload_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let host = Host::from_context(context);
+    Ok(host
+        .and_then(|host| host.onload.borrow().last().cloned())
+        .map(JsValue::from)
+        .unwrap_or_else(JsValue::undefined))
+}
+
+fn window_onload_set(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let callback = args.first().and_then(|value| value.as_object());
+    if let Some(host) = Host::from_context(context) {
+        let mut onload = host.onload.borrow_mut();
+        if let Some(callback) = callback {
+            onload.push(callback);
+        } else {
+            onload.clear();
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn document_get_element_by_id(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(id) = arg_string(args, 0, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let found = {
+        let document = host.document.borrow();
+        find_element(&document, document.root(), &id)
+    };
+    Ok(found
+        .map(|node| wrap_node(node, context))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn document_get_elements_by_tag_name(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let name = arg_string(args, 0, context).unwrap_or_default();
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let found = {
+        let document = host.document.borrow();
+        find_by_tag(&document, document.root(), &name)
+    };
+    Ok(wrap_nodes(&found, context))
+}
+
+fn document_get_elements_by_class_name(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let name = arg_string(args, 0, context).unwrap_or_default();
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let found = {
+        let document = host.document.borrow();
+        find_by_class(&document, document.root(), &name)
+    };
+    Ok(wrap_nodes(&found, context))
+}
+
+fn document_query_selector(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let selector = arg_string(args, 0, context).unwrap_or_default();
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let found = {
+        let document = host.document.borrow();
+        find_by_selector(&document, document.root(), &selector)
+            .into_iter()
+            .next()
+    };
+    Ok(found
+        .map(|node| wrap_node(node, context))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn document_query_selector_all(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let selector = arg_string(args, 0, context).unwrap_or_default();
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let found = {
+        let document = host.document.borrow();
+        find_by_selector(&document, document.root(), &selector)
+    };
+    Ok(wrap_nodes(&found, context))
+}
+
+fn element_query_selector(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let selector = arg_string(args, 0, context).unwrap_or_default();
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let found = {
+        let document = host.document.borrow();
+        find_by_selector(&document, NodeId(raw), &selector)
+            .into_iter()
+            .next()
+    };
+    Ok(found
+        .map(|node| wrap_node(node, context))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn element_query_selector_all(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let selector = arg_string(args, 0, context).unwrap_or_default();
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let found = {
+        let document = host.document.borrow();
+        find_by_selector(&document, NodeId(raw), &selector)
+    };
+    Ok(wrap_nodes(&found, context))
+}
+
+fn document_create_element(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let name = arg_string(args, 0, context).unwrap_or_default();
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let created = host
+        .document
+        .borrow_mut()
+        .create_html_element(&name.to_ascii_lowercase());
+    Ok(wrap_node(created, context))
+}
+
+fn document_create_text_node(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let text = arg_string(args, 0, context).unwrap_or_default();
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let created = host.document.borrow_mut().create_text(&text);
+    Ok(wrap_node(created, context))
+}
+
+fn document_create_comment(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let text = arg_string(args, 0, context).unwrap_or_default();
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let created = host.document.borrow_mut().create_comment(&text);
+    Ok(wrap_node(created, context))
+}
+
+fn node_append_child(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (Some(parent_raw), Some(child_raw)) = (
+        node_raw_from_this(this, context),
+        args.first()
+            .and_then(|value| value.as_object())
+            .and_then(|object| node_raw_from_object(&object, context)),
+    ) else {
+        return Ok(args.first().cloned().unwrap_or_else(JsValue::undefined));
+    };
+    if let Some(host) = Host::from_context(context) {
+        host.invalidate();
+        host.document
+            .borrow_mut()
+            .append_child(NodeId(parent_raw), NodeId(child_raw));
+    }
+    Ok(args.first().cloned().unwrap_or_else(JsValue::undefined))
+}
+
+fn node_remove_child(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(child_raw) = args
+        .first()
+        .and_then(|value| value.as_object())
+        .and_then(|object| node_raw_from_object(&object, context))
+    else {
+        return Ok(JsValue::undefined());
+    };
+    if let Some(host) = Host::from_context(context) {
+        host.invalidate();
+        host.document.borrow_mut().detach(NodeId(child_raw));
+    }
+    Ok(args.first().cloned().unwrap_or_else(JsValue::undefined))
+}
+
+fn node_insert_before(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(parent_raw) = node_raw_from_this(this, context) else {
+        return Ok(args.first().cloned().unwrap_or_else(JsValue::undefined));
+    };
+    let Some(new_raw) = args
+        .first()
+        .and_then(|value| value.as_object())
+        .and_then(|object| node_raw_from_object(&object, context))
+    else {
+        return Ok(args.first().cloned().unwrap_or_else(JsValue::undefined));
+    };
+    let reference = args
+        .get(1)
+        .filter(|value| !value.is_null_or_undefined())
+        .and_then(|value| value.as_object())
+        .and_then(|object| node_raw_from_object(&object, context));
+    if let Some(host) = Host::from_context(context) {
+        host.invalidate();
+        let mut document = host.document.borrow_mut();
+        if let Some(reference) = reference {
+            document.insert_before(NodeId(parent_raw), NodeId(new_raw), Some(NodeId(reference)));
+        } else {
+            document.append_child(NodeId(parent_raw), NodeId(new_raw));
+        }
+    }
+    Ok(args.first().cloned().unwrap_or_else(JsValue::undefined))
+}
+
+fn node_replace_child(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(parent_raw) = node_raw_from_this(this, context) else {
+        return Ok(args.get(1).cloned().unwrap_or_else(JsValue::undefined));
+    };
+    let new_raw = args
+        .first()
+        .and_then(|value| value.as_object())
+        .and_then(|object| node_raw_from_object(&object, context));
+    let old_raw = args
+        .get(1)
+        .and_then(|value| value.as_object())
+        .and_then(|object| node_raw_from_object(&object, context));
+    if let (Some(new_raw), Some(old_raw)) = (new_raw, old_raw) {
+        if let Some(host) = Host::from_context(context) {
+            host.invalidate();
+            let mut document = host.document.borrow_mut();
+            document.insert_before(NodeId(parent_raw), NodeId(new_raw), Some(NodeId(old_raw)));
+            document.detach(NodeId(old_raw));
+        }
+    }
+    Ok(args.get(1).cloned().unwrap_or_else(JsValue::undefined))
+}
+
+fn node_remove(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Some(raw) = node_raw_from_this(this, context) {
+        if let Some(host) = Host::from_context(context) {
+            host.invalidate();
+            host.document.borrow_mut().detach(NodeId(raw));
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn node_clone_node(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let deep = args.first().map(|value| value.to_boolean()).unwrap_or(false);
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let cloned = {
+        let mut document = host.document.borrow_mut();
+        clone_subtree(NodeId(raw), &mut document, deep)
+    };
+    Ok(cloned
+        .map(|node| wrap_node(node, context))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn element_get_attribute(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(name) = arg_string(args, 0, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    Ok(attr_of(raw, &name.to_ascii_lowercase(), &host)
+        .map(|value| JsValue::from(JsString::from(value)))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn element_set_attribute(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(name) = arg_string(args, 0, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let value = arg_string(args, 1, context).unwrap_or_default();
+    if let Some(host) = Host::from_context(context) {
+        set_attr_of(raw, &name.to_ascii_lowercase(), &value, &host);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn element_remove_attribute(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(name) = arg_string(args, 0, context) else {
+        return Ok(JsValue::undefined());
+    };
+    if let Some(host) = Host::from_context(context) {
+        remove_attr_of(raw, &name.to_ascii_lowercase(), &host);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn element_has_attribute(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(false));
+    };
+    let Some(name) = arg_string(args, 0, context) else {
+        return Ok(JsValue::from(false));
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::from(false));
+    };
+    Ok(JsValue::from(has_attr_of(
+        raw,
+        &name.to_ascii_lowercase(),
+        &host,
+    )))
+}
+
+fn node_type_get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let node_type = match node_kind_of(raw, &host) {
+        Some(NodeKind::Element(_)) => 1,
+        Some(NodeKind::Text(_)) => 3,
+        Some(NodeKind::Comment(_)) => 8,
+        Some(NodeKind::Document) => 9,
+        Some(NodeKind::DocumentType(_)) => 10,
+        Some(NodeKind::DocumentFragment) => 11,
+        _ => 0,
+    };
+    Ok(JsValue::from(node_type))
+}
+
+fn node_name_of(raw: u32, host: &Host) -> String {
+    let document = host.document.borrow();
+    match document.kind(NodeId(raw)) {
+        Some(NodeKind::Element(element)) => {
+            document.resolve(element.name).to_ascii_uppercase()
+        }
+        Some(NodeKind::Text(_)) => "#text".to_owned(),
+        Some(NodeKind::Comment(_)) => "#comment".to_owned(),
+        Some(NodeKind::Document) => "#document".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn node_name_get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    Ok(JsValue::from(JsString::from(node_name_of(raw, &host))))
+}
+
+fn tag_name_of(raw: u32, host: &Host) -> String {
+    let document = host.document.borrow();
+    match document.kind(NodeId(raw)) {
+        Some(NodeKind::Element(element)) => document.resolve(element.name).to_ascii_uppercase(),
+        _ => String::new(),
+    }
+}
+
+fn tag_name_get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    Ok(JsValue::from(JsString::from(tag_name_of(raw, &host))))
+}
+
+fn attribute_property_get(
+    this: &JsValue,
+    context: &mut Context,
+    name: &str,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    Ok(attr_of(raw, name, &host)
+        .map(|value| JsValue::from(JsString::from(value)))
+        .unwrap_or_else(|| JsValue::from(JsString::from(""))))
+}
+
+fn attribute_property_set(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+    name: &str,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let value = arg_string(args, 0, context).unwrap_or_default();
+    if let Some(host) = Host::from_context(context) {
+        set_attr_of(raw, name, &value, &host);
+    }
+    Ok(JsValue::undefined())
+}
+
+macro_rules! attribute_accessors {
+    ($(($get:ident, $set:ident, $css:literal)),* $(,)?) => {
+        $(
+            fn $get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+                attribute_property_get(this, context, $css)
+            }
+            fn $set(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+                attribute_property_set(this, args, context, $css)
+            }
+        )*
+    };
+}
+
+attribute_accessors!(
+    (attribute_get_href, href_set, "href"),
+    (attribute_get_src, src_set, "src"),
+    (attribute_get_type, type_set, "type"),
+    (attribute_get_title, title_set, "title"),
+    (attribute_get_alt, alt_set, "alt"),
+    (attribute_get_name, name_set, "name"),
+    (attribute_get_placeholder, placeholder_set, "placeholder"),
+    (id_get, id_set, "id"),
+    (class_name_get, class_name_set, "class"),
+    (value_get, value_set, "value"),
+);
+
+fn bool_attribute_get(
+    this: &JsValue,
+    context: &mut Context,
+    name: &str,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(false));
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::from(false));
+    };
+    Ok(JsValue::from(has_attr_of(raw, name, &host)))
+}
+
+fn bool_attribute_set(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+    name: &str,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let enabled = args.first().map(|value| value.to_boolean()).unwrap_or(false);
+    if let Some(host) = Host::from_context(context) {
+        if enabled {
+            set_attr_of(raw, name, name, &host);
+        } else {
+            remove_attr_of(raw, name, &host);
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn checked_get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    bool_attribute_get(this, context, "checked")
+}
+
+fn checked_set(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    bool_attribute_set(this, args, context, "checked")
+}
+
+fn disabled_get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    bool_attribute_get(this, context, "disabled")
+}
+
+fn disabled_set(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    bool_attribute_set(this, args, context, "disabled")
+}
+
+fn hidden_get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    bool_attribute_get(this, context, "hidden")
+}
+
+fn text_content_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let text = {
+        let document = host.document.borrow();
+        text_content_of(NodeId(raw), &document)
+    };
+    Ok(JsValue::from(JsString::from(text)))
+}
+
+fn text_content_set(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let text = arg_string(args, 0, context).unwrap_or_default();
+    if let Some(host) = Host::from_context(context) {
+        host.invalidate();
+        let mut document = host.document.borrow_mut();
+        let node = NodeId(raw);
+        if let Some(NodeKind::Text(existing)) = document.get_mut(node).map(|data| &mut data.kind) {
+            *existing = text;
+            return Ok(JsValue::undefined());
+        }
+        let children: Vec<NodeId> = document.children(node).collect();
+        for child in children {
+            document.remove(child);
+        }
+        let text_node = document.create_text(&text);
+        document.append_child(node, text_node);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn inner_html_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    Ok(JsValue::from(JsString::from(inner_html_of(raw, &host))))
+}
+
+fn inner_html_set(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let html = arg_string(args, 0, context).unwrap_or_default();
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let parsed = apricus_html::parse_document(&format!("<!doctype html><body>{html}</body>"), false);
+    host.invalidate();
+    let mut document = host.document.borrow_mut();
+    let node = NodeId(raw);
+    if !document.contains(node) {
+        return Ok(JsValue::undefined());
+    }
+    let children: Vec<NodeId> = document.children(node).collect();
+    for child in children {
+        document.remove(child);
+    }
+    let body = {
+        let mut found = None;
+        for candidate in parsed.descendants_inclusive(parsed.root()) {
+            if parsed.is_html_element_named(candidate, "body") {
+                found = Some(candidate);
+                break;
+            }
+        }
+        found
+    };
+    if let Some(body) = body {
+        for child in parsed.children(body) {
+            import_node(&parsed, child, &mut document, node);
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn outer_html_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let html = {
+        let document = host.document.borrow();
+        let mut output = String::new();
+        serialize_node(NodeId(raw), &document, &mut output);
+        output
+    };
+    Ok(JsValue::from(JsString::from(html)))
+}
+
+fn style_get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Ok(object) = build_style_object(raw, context) else {
+        return Ok(JsValue::null());
+    };
+    Ok(object.into())
+}
+
+fn is_computed_style(this: &JsValue, context: &mut Context) -> bool {
+    this.as_object()
+        .and_then(|object| object.get(js_string!("__apricus_computed"), context).ok())
+        .map(|value| value.to_boolean())
+        .unwrap_or(false)
+}
+
+fn style_css_text_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if is_computed_style(this, context) {
+        return Ok(JsValue::from(JsString::from("")));
+    }
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    Ok(JsValue::from(JsString::from(
+        attr_of(raw, "style", &host).unwrap_or_default(),
+    )))
+}
+
+fn style_css_text_set(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if is_computed_style(this, context) {
+        return Ok(JsValue::undefined());
+    }
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let value = arg_string(args, 0, context).unwrap_or_default();
+    if let Some(host) = Host::from_context(context) {
+        set_attr_of(raw, "style", &value, &host);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn read_inline_declarations(raw: u32, host: &Host) -> Vec<(String, String)> {
+    let Some(style) = attr_of(raw, "style", host) else {
+        return Vec::new();
+    };
+    parse_inline_style(&style)
+        .into_iter()
+        .map(|declaration| {
+            let value = if declaration.important {
+                format!("{} !important", declaration.value)
+            } else {
+                declaration.value
+            };
+            (declaration.name.to_ascii_lowercase(), value)
+        })
+        .collect()
+}
+
+fn write_inline_declarations(raw: u32, declarations: &[(String, String)], host: &Host) {
+    let mut text = String::new();
+    for (name, value) in declarations {
+        text.push_str(name);
+        text.push_str(": ");
+        text.push_str(value);
+        text.push_str("; ");
+    }
+    let text = text.trim().to_owned();
+    if text.is_empty() {
+        remove_attr_of(raw, "style", host);
+    } else {
+        set_attr_of(raw, "style", &text, host);
+    }
+}
+
+fn style_property_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+    css_name: &str,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    if is_computed_style(this, context) {
+        let snapshot = layout_snapshot(&host);
+        let value = snapshot.styles.property(NodeId(raw), css_name);
+        return Ok(JsValue::from(JsString::from(value)));
+    }
+    let declarations = read_inline_declarations(raw, &host);
+    let value = declarations
+        .into_iter()
+        .rev()
+        .find(|(name, _)| name == css_name)
+        .map(|(_, value)| value)
+        .unwrap_or_default();
+    Ok(JsValue::from(JsString::from(value)))
+}
+
+fn style_property_set(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+    css_name: &str,
+) -> JsResult<JsValue> {
+    if is_computed_style(this, context) {
+        return Ok(JsValue::undefined());
+    }
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let value = arg_string(args, 0, context).unwrap_or_default();
+    if let Some(host) = Host::from_context(context) {
+        let mut declarations = read_inline_declarations(raw, &host);
+        declarations.retain(|(name, _)| name != css_name);
+        if !value.trim().is_empty() {
+            declarations.push((css_name.to_owned(), value));
+        }
+        write_inline_declarations(raw, &declarations, &host);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn style_set_property(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if is_computed_style(this, context) {
+        return Ok(JsValue::undefined());
+    }
+    let Some(name) = arg_string(args, 0, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let css_name = camel_to_kebab(&name);
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let value = arg_string(args, 1, context).unwrap_or_default();
+    if let Some(host) = Host::from_context(context) {
+        let mut declarations = read_inline_declarations(raw, &host);
+        declarations.retain(|(name, _)| name != &css_name);
+        if !value.trim().is_empty() {
+            declarations.push((css_name, value));
+        }
+        write_inline_declarations(raw, &declarations, &host);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn style_get_property(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(name) = arg_string(args, 0, context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    style_property_get(this, args, context, &camel_to_kebab(&name))
+}
+
+fn camel_to_kebab(name: &str) -> String {
+    let mut output = String::new();
+    for character in name.chars() {
+        if character.is_ascii_uppercase() {
+            output.push('-');
+            output.push(character.to_ascii_lowercase());
+        } else {
+            output.push(character.to_ascii_lowercase());
+        }
+    }
+    output
+}
+
+macro_rules! style_properties {
+    ($(($get:ident, $set:ident, $js_name:literal, $css_name:literal)),* $(,)?) => {
+        $(
+            fn $get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+                style_property_get(this, _args, context, $css_name)
+            }
+            fn $set(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+                style_property_set(this, args, context, $css_name)
+            }
+        )*
+
+        fn build_style_object(raw: u32, context: &mut Context) -> JsResult<JsObject> {
+            let object = ObjectInitializer::new(context)
+                .function(
+                    NativeFunction::from_fn_ptr(style_set_property),
+                    js_string!("setProperty"),
+                    2,
+                )
+                .function(
+                    NativeFunction::from_fn_ptr(style_get_property),
+                    js_string!("getPropertyValue"),
+                    1,
+                )
+                .function(
+                    NativeFunction::from_fn_ptr(style_remove_property),
+                    js_string!("removeProperty"),
+                    1,
+                )
+                .build();
+            set_node_marker(&object, raw, context)?;
+            define_accessor(&object, "cssText", style_css_text_get, Some(style_css_text_set), context)?;
+            $(
+                define_accessor(&object, $js_name, $get, Some($set), context)?;
+            )*
+            Ok(object)
+        }
+    };
+}
+
+style_properties!(
+    (s_display_get, s_display_set, "display", "display"),
+    (s_color_get, s_color_set, "color", "color"),
+    (s_background_color_get, s_background_color_set, "backgroundColor", "background-color"),
+    (s_background_get, s_background_set, "background", "background"),
+    (s_width_get, s_width_set, "width", "width"),
+    (s_height_get, s_height_set, "height", "height"),
+    (s_min_width_get, s_min_width_set, "minWidth", "min-width"),
+    (s_min_height_get, s_min_height_set, "minHeight", "min-height"),
+    (s_max_width_get, s_max_width_set, "maxWidth", "max-width"),
+    (s_max_height_get, s_max_height_set, "maxHeight", "max-height"),
+    (s_margin_get, s_margin_set, "margin", "margin"),
+    (s_margin_top_get, s_margin_top_set, "marginTop", "margin-top"),
+    (s_margin_right_get, s_margin_right_set, "marginRight", "margin-right"),
+    (s_margin_bottom_get, s_margin_bottom_set, "marginBottom", "margin-bottom"),
+    (s_margin_left_get, s_margin_left_set, "marginLeft", "margin-left"),
+    (s_padding_get, s_padding_set, "padding", "padding"),
+    (s_padding_top_get, s_padding_top_set, "paddingTop", "padding-top"),
+    (s_padding_right_get, s_padding_right_set, "paddingRight", "padding-right"),
+    (s_padding_bottom_get, s_padding_bottom_set, "paddingBottom", "padding-bottom"),
+    (s_padding_left_get, s_padding_left_set, "paddingLeft", "padding-left"),
+    (s_border_get, s_border_set, "border", "border"),
+    (s_border_top_get, s_border_top_set, "borderTop", "border-top"),
+    (s_border_right_get, s_border_right_set, "borderRight", "border-right"),
+    (s_border_bottom_get, s_border_bottom_set, "borderBottom", "border-bottom"),
+    (s_border_left_get, s_border_left_set, "borderLeft", "border-left"),
+    (s_border_color_get, s_border_color_set, "borderColor", "border-color"),
+    (s_border_width_get, s_border_width_set, "borderWidth", "border-width"),
+    (s_border_style_get, s_border_style_set, "borderStyle", "border-style"),
+    (s_border_radius_get, s_border_radius_set, "borderRadius", "border-radius"),
+    (s_font_size_get, s_font_size_set, "fontSize", "font-size"),
+    (s_font_weight_get, s_font_weight_set, "fontWeight", "font-weight"),
+    (s_font_family_get, s_font_family_set, "fontFamily", "font-family"),
+    (s_font_style_get, s_font_style_set, "fontStyle", "font-style"),
+    (s_line_height_get, s_line_height_set, "lineHeight", "line-height"),
+    (s_letter_spacing_get, s_letter_spacing_set, "letterSpacing", "letter-spacing"),
+    (s_text_align_get, s_text_align_set, "textAlign", "text-align"),
+    (s_text_decoration_get, s_text_decoration_set, "textDecoration", "text-decoration"),
+    (s_text_transform_get, s_text_transform_set, "textTransform", "text-transform"),
+    (s_white_space_get, s_white_space_set, "whiteSpace", "white-space"),
+    (s_position_get, s_position_set, "position", "position"),
+    (s_top_get, s_top_set, "top", "top"),
+    (s_right_get, s_right_set, "right", "right"),
+    (s_bottom_get, s_bottom_set, "bottom", "bottom"),
+    (s_left_get, s_left_set, "left", "left"),
+    (s_visibility_get, s_visibility_set, "visibility", "visibility"),
+    (s_opacity_get, s_opacity_set, "opacity", "opacity"),
+    (s_overflow_get, s_overflow_set, "overflow", "overflow"),
+    (s_z_index_get, s_z_index_set, "zIndex", "z-index"),
+    (s_cursor_get, s_cursor_set, "cursor", "cursor"),
+    (s_float_get, s_float_set, "cssFloat", "float"),
+    (s_clear_get, s_clear_set, "clear", "clear"),
+    (s_box_sizing_get, s_box_sizing_set, "boxSizing", "box-sizing"),
+    (s_vertical_align_get, s_vertical_align_set, "verticalAlign", "vertical-align"),
+    (s_list_style_get, s_list_style_set, "listStyle", "list-style"),
+    (s_outline_get, s_outline_set, "outline", "outline"),
+);
+
+fn style_remove_property(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(name) = arg_string(args, 0, context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    let css_name = camel_to_kebab(&name);
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    let previous = style_property_get(this, args, context, &css_name)?;
+    let mut declarations = read_inline_declarations(raw, &host);
+    declarations.retain(|(name, _)| name != &css_name);
+    write_inline_declarations(raw, &declarations, &host);
+    Ok(previous)
+}
+
+fn class_list_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let raw = node_raw_from_this(this, context);
+    let classes = raw
+        .and_then(|raw| Host::from_context(context).and_then(|host| attr_of(raw, "class", &host)))
+        .unwrap_or_default();
+    let values: Vec<JsValue> = classes
+        .split_ascii_whitespace()
+        .map(|name| JsValue::from(JsString::from(name)))
+        .collect();
+    Ok(JsArray::from_iter(values, context).into())
+}
+
+fn children_get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let children = element_children_of(raw, &host);
+    Ok(wrap_nodes(&children, context))
+}
+
+fn child_nodes_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let children = all_children_of(raw, &host);
+    Ok(wrap_nodes(&children, context))
+}
+
+fn parent_node_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let parent = {
+        let document = host.document.borrow();
+        let node = NodeId(raw);
+        if document.contains(node) {
+            document.parent(node)
+        } else {
+            None
+        }
+    };
+    Ok(parent
+        .filter(|parent| matches!(node_kind_of(parent.raw(), &host), Some(NodeKind::Element(_))))
+        .map(|parent| wrap_node(parent, context))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn first_child_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    sibling_or_child(this, context, ChildLink::First)
+}
+
+fn last_child_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    sibling_or_child(this, context, ChildLink::Last)
+}
+
+fn next_sibling_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    sibling_or_child(this, context, ChildLink::Next)
+}
+
+fn previous_sibling_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    sibling_or_child(this, context, ChildLink::Previous)
+}
+
+enum ChildLink {
+    First,
+    Last,
+    Next,
+    Previous,
+}
+
+fn sibling_or_child(
+    this: &JsValue,
+    context: &mut Context,
+    link: ChildLink,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let found = {
+        let document = host.document.borrow();
+        let node = NodeId(raw);
+        if !document.contains(node) {
+            None
+        } else {
+            match link {
+                ChildLink::First => document.first_child(node),
+                ChildLink::Last => document.last_child(node),
+                ChildLink::Next => document.next_sibling(node),
+                ChildLink::Previous => document.prev_sibling(node),
+            }
+        }
+    };
+    Ok(found
+        .map(|found| wrap_node(found, context))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn document_element_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let found = {
+        let document = host.document.borrow();
+        find_by_tag(&document, document.root(), "html")
+            .into_iter()
+            .next()
+    };
+    Ok(found
+        .map(|node| wrap_node(node, context))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn document_head_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    document_special_get("head", context)
+}
+
+fn document_body_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    document_special_get("body", context)
+}
+
+fn document_special_get(name: &str, context: &mut Context) -> JsResult<JsValue> {
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let found = {
+        let document = host.document.borrow();
+        let html = find_by_tag(&document, document.root(), "html")
+            .into_iter()
+            .next();
+        html.and_then(|html| {
+            document
+                .descendants(html)
+                .find(|node| document.is_html_element_named(*node, name))
+        })
+    };
+    Ok(found
+        .map(|node| wrap_node(node, context))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn document_body_set(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if let Some(raw) = args
+        .first()
+        .and_then(|value| value.as_object())
+        .and_then(|object| node_raw_from_object(&object, context))
+    {
+        if let Some(host) = Host::from_context(context) {
+            host.invalidate();
+            let mut document = host.document.borrow_mut();
+            let html = find_by_tag(&document, document.root(), "html")
+                .into_iter()
+                .next();
+            if let Some(html) = html {
+                let old = document
+                    .descendants(html)
+                    .find(|node| document.is_html_element_named(*node, "body"));
+                if let Some(old) = old {
+                    document.remove(old);
+                }
+                document.append_child(html, NodeId(raw));
+            }
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn document_title_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    let title = {
+        let document = host.document.borrow();
+        document
+            .descendants_inclusive(document.root())
+            .find(|node| {
+                document
+                    .element(*node)
+                    .is_some_and(|element| {
+                        element.namespace == Namespace::Html
+                            && document.resolve(element.name).eq_ignore_ascii_case("title")
+                    })
+            })
+            .map(|node| text_content_of(node, &document))
+            .unwrap_or_default()
+    };
+    Ok(JsValue::from(JsString::from(title)))
+}
+
+fn document_title_set(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let title = arg_string(args, 0, context).unwrap_or_default();
+    if let Some(host) = Host::from_context(context) {
+        host.invalidate();
+        let mut document = host.document.borrow_mut();
+        let existing = document
+            .descendants_inclusive(document.root())
+            .find(|node| {
+                document
+                    .element(*node)
+                    .is_some_and(|element| {
+                        element.namespace == Namespace::Html
+                            && document.resolve(element.name).eq_ignore_ascii_case("title")
+                    })
+            });
+        if let Some(existing) = existing {
+            let children: Vec<NodeId> = document.children(existing).collect();
+            for child in children {
+                document.remove(child);
+            }
+            let text = document.create_text(&title);
+            document.append_child(existing, text);
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn document_ready_state_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let _ = context;
+    Ok(JsValue::from(JsString::from("complete")))
+}
+
+fn document_default_view_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(context.global_object().into())
+}
+
+fn encode_uri_component(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let text = arg_string(args, 0, context).unwrap_or_default();
+    let mut output = String::new();
+    for byte in text.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~'
+            | b'*' | b'\'' | b'(' | b')' => output.push(*byte as char),
+            _ => output.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    Ok(JsValue::from(JsString::from(output)))
+}
+
+fn decode_uri_component(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let text = arg_string(args, 0, context).unwrap_or_default();
+    let bytes = text.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2])) {
+                output.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    let decoded = String::from_utf8_lossy(&output).into_owned();
+    Ok(JsValue::from(JsString::from(decoded)))
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn build_computed_style_object(raw: u32, context: &mut Context) -> JsResult<JsObject> {
+    let object = build_style_object(raw, context)?;
+    object.define_property_or_throw(
+        js_string!("__apricus_computed"),
+        PropertyDescriptor::builder()
+            .value(JsValue::from(true))
+            .writable(false)
+            .enumerable(false)
+            .configurable(false)
+            .build(),
+        context,
+    )?;
+    Ok(object)
+}
+
+fn get_computed_style(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = args
+        .first()
+        .and_then(|value| value.as_object())
+        .and_then(|object| node_raw_from_object(&object, context))
+    else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let _ = layout_snapshot(&host);
+    Ok(build_computed_style_object(raw, context)?.into())
+}
+
+enum BoxMetric {
+    OffsetWidth,
+    OffsetHeight,
+    OffsetLeft,
+    OffsetTop,
+    ClientWidth,
+    ClientHeight,
+    ClientLeft,
+    ClientTop,
+    ScrollWidth,
+    ScrollHeight,
+}
+
+fn box_metric(this: &JsValue, context: &mut Context, metric: BoxMetric) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(0.0));
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::from(0.0));
+    };
+    let snapshot = layout_snapshot(&host);
+    let Some(layout_box) = snapshot.tree.find(NodeId(raw)) else {
+        return Ok(JsValue::from(0.0));
+    };
+    let geometry = layout_box.geometry();
+    let value = match metric {
+        BoxMetric::OffsetWidth => geometry.border_box.width.round(),
+        BoxMetric::OffsetHeight => geometry.border_box.height.round(),
+        BoxMetric::OffsetLeft => geometry.border_box.x.round(),
+        BoxMetric::OffsetTop => geometry.border_box.y.round(),
+        BoxMetric::ClientWidth => geometry.padding_box.width.round(),
+        BoxMetric::ClientHeight => geometry.padding_box.height.round(),
+        BoxMetric::ClientLeft => layout_box.used_borders().left.round(),
+        BoxMetric::ClientTop => layout_box.used_borders().top.round(),
+        BoxMetric::ScrollWidth => geometry
+            .padding_box
+            .width
+            .max(geometry.content_box.width)
+            .round(),
+        BoxMetric::ScrollHeight => geometry
+            .padding_box
+            .height
+            .max(geometry.content_box.height)
+            .round(),
+    };
+    Ok(JsValue::from(value))
+}
+
+macro_rules! box_metrics {
+    ($(($get:ident, $metric:ident)),* $(,)?) => {
+        $(
+            fn $get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+                box_metric(this, context, BoxMetric::$metric)
+            }
+        )*
+    };
+}
+
+box_metrics!(
+    (offset_width_get, OffsetWidth),
+    (offset_height_get, OffsetHeight),
+    (offset_left_get, OffsetLeft),
+    (offset_top_get, OffsetTop),
+    (client_width_get, ClientWidth),
+    (client_height_get, ClientHeight),
+    (client_left_get, ClientLeft),
+    (client_top_get, ClientTop),
+    (scroll_width_get, ScrollWidth),
+    (scroll_height_get, ScrollHeight),
+);
+
+fn rect_object(x: f64, y: f64, width: f64, height: f64, context: &mut Context) -> JsObject {
+    ObjectInitializer::new(context)
+        .property(js_string!("x"), JsValue::from(x), JsAttribute::all())
+        .property(js_string!("y"), JsValue::from(y), JsAttribute::all())
+        .property(js_string!("left"), JsValue::from(x), JsAttribute::all())
+        .property(js_string!("top"), JsValue::from(y), JsAttribute::all())
+        .property(
+            js_string!("width"),
+            JsValue::from(width),
+            JsAttribute::all(),
+        )
+        .property(
+            js_string!("height"),
+            JsValue::from(height),
+            JsAttribute::all(),
+        )
+        .property(
+            js_string!("right"),
+            JsValue::from(x + width),
+            JsAttribute::all(),
+        )
+        .property(
+            js_string!("bottom"),
+            JsValue::from(y + height),
+            JsAttribute::all(),
+        )
+        .build()
+}
+
+fn element_get_bounding_client_rect(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(rect_object(0.0, 0.0, 0.0, 0.0, context).into());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(rect_object(0.0, 0.0, 0.0, 0.0, context).into());
+    };
+    let snapshot = layout_snapshot(&host);
+    let rect = snapshot
+        .tree
+        .find(NodeId(raw))
+        .map(|layout_box| layout_box.geometry().border_box)
+        .unwrap_or_default();
+    Ok(rect_object(rect.x, rect.y, rect.width, rect.height, context).into())
+}
+
+fn element_get_client_rects(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsArray::from_iter(Vec::new(), context).into());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsArray::from_iter(Vec::new(), context).into());
+    };
+    let snapshot = layout_snapshot(&host);
+    let rects = match snapshot.tree.find(NodeId(raw)) {
+        Some(layout_box) => {
+            let rect = layout_box.geometry().border_box;
+            vec![rect_object(rect.x, rect.y, rect.width, rect.height, context).into()]
+        }
+        None => Vec::new(),
+    };
+    Ok(JsArray::from_iter(rects, context).into())
+}
+
+fn offset_parent_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let snapshot = layout_snapshot(&host);
+    let parent = {
+        let document = host.document.borrow();
+        let mut current = document.parent(NodeId(raw));
+        let mut found = None;
+        while let Some(node) = current {
+            if document.element(node).is_some() {
+                let position = snapshot.styles.property(node, "position");
+                if !position.is_empty() && position != "static" {
+                    found = Some(node);
+                    break;
+                }
+                if document.is_html_element_named(node, "body") {
+                    found = Some(node);
+                    break;
+                }
+            }
+            current = document.parent(node);
+        }
+        found
+    };
+    Ok(parent
+        .map(|node| wrap_node(node, context))
+        .unwrap_or_else(JsValue::null))
+}

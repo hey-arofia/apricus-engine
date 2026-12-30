@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/apricus-core", "crates/apricus-css", "crates/apricus-dom", "crates/apricus-ffi", "crates/apricus-html", "crates/apricus-layout"]
+members = ["crates/apricus-core", "crates/apricus-css", "crates/apricus-dom", "crates/apricus-engine", "crates/apricus-ffi", "crates/apricus-html", "crates/apricus-layout"]
 
 [workspace.package]
 version = "0.4.1"

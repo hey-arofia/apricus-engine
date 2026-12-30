@@ -118,9 +118,11 @@ TexturePtr create_frame_texture(SDL_Renderer* renderer, std::uint32_t width, std
 
 apricus_ffi::DisplayList render_frame(
     const std::string& html,
+    const std::string& base_url,
     const apricus_ffi::ViewportState& viewport) {
-    return apricus_ffi::render_html(
+    return apricus_ffi::render_document(
         rust::Str(html.data(), html.size()),
+        rust::Str(base_url.data(), base_url.size()),
         viewport.width(),
         viewport.height(),
         viewport.scroll_x(),
@@ -158,7 +160,7 @@ int run_window(const WindowOptions& options) {
 
     auto renderer = std::make_unique<gfx::Renderer>(options.width, options.height);
     gfx::PixelBuffer pixels =
-        renderer->render(render_frame(options.html, *viewport));
+        renderer->render(render_frame(options.html, options.base_url, *viewport));
     TexturePtr texture = create_frame_texture(sdl_renderer.get(), options.width, options.height);
 
     bool texture_dirty = true;
@@ -217,7 +219,7 @@ int run_window(const WindowOptions& options) {
         }
 
         if (document_dirty) {
-            pixels = renderer->render(render_frame(options.html, *viewport));
+            pixels = renderer->render(render_frame(options.html, options.base_url, *viewport));
             document_dirty = false;
             texture_dirty = true;
         }
