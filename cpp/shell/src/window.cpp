@@ -116,6 +116,17 @@ TexturePtr create_frame_texture(SDL_Renderer* renderer, std::uint32_t width, std
     return texture;
 }
 
+apricus_ffi::DisplayList render_frame(
+    const std::string& html,
+    const apricus_ffi::ViewportState& viewport) {
+    return apricus_ffi::render_html(
+        rust::Str(html.data(), html.size()),
+        viewport.width(),
+        viewport.height(),
+        viewport.scroll_x(),
+        viewport.scroll_y());
+}
+
 }
 
 int run_window(const WindowOptions& options) {
@@ -145,12 +156,13 @@ int run_window(const WindowOptions& options) {
     auto viewport = apricus_ffi::new_viewport_state(options.width, options.height);
     update_window_title(window.get(), *viewport);
 
-    const apricus_ffi::DisplayList display_list = apricus_ffi::render_stub();
     auto renderer = std::make_unique<gfx::Renderer>(options.width, options.height);
-    gfx::PixelBuffer pixels = renderer->render(display_list);
+    gfx::PixelBuffer pixels =
+        renderer->render(render_frame(options.html, *viewport));
     TexturePtr texture = create_frame_texture(sdl_renderer.get(), options.width, options.height);
 
     bool texture_dirty = true;
+    bool document_dirty = false;
     bool running = true;
     auto next_frame = std::chrono::steady_clock::now();
 
@@ -177,24 +189,22 @@ int run_window(const WindowOptions& options) {
                     }
 
                     viewport->on_resize(new_width, new_height);
-                    const std::uint32_t width = viewport->width();
-                    const std::uint32_t height = viewport->height();
-                    renderer = std::make_unique<gfx::Renderer>(width, height);
-                    pixels = renderer->render(display_list);
-                    texture = create_frame_texture(sdl_renderer.get(), width, height);
-                    texture_dirty = true;
+                    renderer = std::make_unique<gfx::Renderer>(new_width, new_height);
+                    texture = create_frame_texture(sdl_renderer.get(), new_width, new_height);
+                    document_dirty = true;
                     update_window_title(window.get(), *viewport);
                 }
                 break;
             case SDL_MOUSEWHEEL: {
-                float delta_x = event.wheel.preciseX;
                 float delta_y = event.wheel.preciseY;
                 if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
-                    delta_x = -delta_x;
                     delta_y = -delta_y;
                 }
-                viewport->on_scroll(delta_x, delta_y);
-                update_window_title(window.get(), *viewport);
+                if (delta_y < 0.0F) {
+                    viewport->on_scroll(0.0F, -delta_y);
+                    document_dirty = true;
+                    update_window_title(window.get(), *viewport);
+                }
                 break;
             }
             default:
@@ -204,6 +214,12 @@ int run_window(const WindowOptions& options) {
 
         if (!running) {
             break;
+        }
+
+        if (document_dirty) {
+            pixels = renderer->render(render_frame(options.html, *viewport));
+            document_dirty = false;
+            texture_dirty = true;
         }
 
         if (texture_dirty) {

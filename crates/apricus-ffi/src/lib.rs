@@ -1,10 +1,11 @@
 mod viewport;
 
 use apricus_core::{
-    Color as CoreColor, DisplayCommand as CoreDisplayCommand,
-    DisplayList as CoreDisplayList, DrawBorder as CoreDrawBorder, DrawText as CoreDrawText,
-    FillRect as CoreFillRect, Rect as CoreRect,
+    Color as CoreColor, DisplayCommand as CoreDisplayCommand, DisplayList as CoreDisplayList,
+    DrawBorder as CoreDrawBorder, DrawText as CoreDrawText, FillPath as CoreFillPath,
+    FillRect as CoreFillRect, Point as CorePoint, Rect as CoreRect,
 };
+use apricus_css::value::ViewportSize;
 
 pub use viewport::ViewportState;
 
@@ -24,6 +25,12 @@ mod ffi {
         y: f32,
         width: f32,
         height: f32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Point {
+        x: f32,
+        y: f32,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,10 +54,17 @@ mod ffi {
         color: Color,
     }
 
+    struct FillPath {
+        points: Vec<Point>,
+        contours: Vec<u32>,
+        color: Color,
+    }
+
     enum DisplayCommandTag {
         FillRect,
         DrawBorder,
         DrawText,
+        FillPath,
     }
 
     struct DisplayCommand {
@@ -58,6 +72,7 @@ mod ffi {
         fill_rect: FillRect,
         draw_border: DrawBorder,
         draw_text: DrawText,
+        fill_path: FillPath,
     }
 
     struct DisplayList {
@@ -67,7 +82,13 @@ mod ffi {
     extern "Rust" {
         type ViewportState;
 
-        fn render_stub() -> DisplayList;
+        fn render_html(
+            html: &str,
+            width: u32,
+            height: u32,
+            scroll_x: f32,
+            scroll_y: f32,
+        ) -> DisplayList;
         fn dump_dom(html: &str) -> String;
         fn new_viewport_state(width: u32, height: u32) -> Box<ViewportState>;
         fn on_resize(&mut self, width: u32, height: u32);
@@ -80,7 +101,8 @@ mod ffi {
 }
 
 pub use ffi::{
-    Color, DisplayCommand, DisplayCommandTag, DisplayList, DrawBorder, DrawText, FillRect, Rect,
+    Color, DisplayCommand, DisplayCommandTag, DisplayList, DrawBorder, DrawText, FillPath, FillRect,
+    Point, Rect,
 };
 
 fn convert_color(color: CoreColor) -> Color {
@@ -101,36 +123,41 @@ fn convert_rect(rect: CoreRect) -> Rect {
     }
 }
 
+fn convert_point(point: CorePoint) -> Point {
+    Point {
+        x: point.x,
+        y: point.y,
+    }
+}
+
+fn default_color() -> Color {
+    Color {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    }
+}
+
+fn default_rect() -> Rect {
+    Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    }
+}
+
 fn empty_command(tag: DisplayCommandTag) -> DisplayCommand {
     DisplayCommand {
         tag,
         fill_rect: FillRect {
-            rect: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 0.0,
-            },
-            color: Color {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 0,
-            },
+            rect: default_rect(),
+            color: default_color(),
         },
         draw_border: DrawBorder {
-            rect: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 0.0,
-            },
-            color: Color {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 0,
-            },
+            rect: default_rect(),
+            color: default_color(),
             thickness: 0.0,
         },
         draw_text: DrawText {
@@ -138,12 +165,12 @@ fn empty_command(tag: DisplayCommandTag) -> DisplayCommand {
             y: 0.0,
             text: String::new(),
             font_size: 0.0,
-            color: Color {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 0,
-            },
+            color: default_color(),
+        },
+        fill_path: FillPath {
+            points: Vec::new(),
+            contours: Vec::new(),
+            color: default_color(),
         },
     }
 }
@@ -173,6 +200,14 @@ fn convert_draw_text(text: CoreDrawText) -> DrawText {
     }
 }
 
+fn convert_fill_path(path: CoreFillPath) -> FillPath {
+    FillPath {
+        points: path.points.into_iter().map(convert_point).collect(),
+        contours: path.contours,
+        color: convert_color(path.color),
+    }
+}
+
 fn convert_command(command: CoreDisplayCommand) -> DisplayCommand {
     let mut converted = empty_command(DisplayCommandTag::FillRect);
 
@@ -189,6 +224,10 @@ fn convert_command(command: CoreDisplayCommand) -> DisplayCommand {
             converted.tag = DisplayCommandTag::DrawText;
             converted.draw_text = convert_draw_text(text);
         }
+        CoreDisplayCommand::FillPath(path) => {
+            converted.tag = DisplayCommandTag::FillPath;
+            converted.fill_path = convert_fill_path(path);
+        }
     }
 
     converted
@@ -200,8 +239,37 @@ fn convert_display_list(display_list: CoreDisplayList) -> DisplayList {
     }
 }
 
-pub fn render_stub() -> DisplayList {
-    convert_display_list(apricus_core::render_stub())
+pub fn render_html(
+    html: &str,
+    width: u32,
+    height: u32,
+    scroll_x: f32,
+    scroll_y: f32,
+) -> DisplayList {
+    if width == 0 || height == 0 {
+        return DisplayList {
+            commands: Vec::new(),
+        };
+    }
+    let document = apricus_html::parse_document(html, false);
+    let viewport = ViewportSize {
+        width: f64::from(width),
+        height: f64::from(height),
+    };
+    let fonts = apricus_layout::system_fonts();
+    let tree = apricus_layout::layout_document_with_fonts(&document, viewport, fonts);
+    let scroll_x = if scroll_x.is_finite() {
+        f64::from(scroll_x)
+    } else {
+        0.0
+    };
+    let scroll_y = if scroll_y.is_finite() {
+        f64::from(scroll_y)
+    } else {
+        0.0
+    };
+    let display_list = apricus_layout::paint_tree_with_scroll(&tree, fonts, scroll_x, scroll_y);
+    convert_display_list(display_list)
 }
 
 pub fn dump_dom(html: &str) -> String {
@@ -216,24 +284,6 @@ pub fn new_viewport_state(width: u32, height: u32) -> Box<ViewportState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stub_encodes_hardcoded_rectangle_in_tagged_union() {
-        let display_list = render_stub();
-
-        assert_eq!(display_list.commands.len(), 1);
-
-        let command = &display_list.commands[0];
-        assert!(command.tag == DisplayCommandTag::FillRect);
-        assert_eq!(command.fill_rect.rect.x, 100.0);
-        assert_eq!(command.fill_rect.rect.y, 100.0);
-        assert_eq!(command.fill_rect.rect.width, 600.0);
-        assert_eq!(command.fill_rect.rect.height, 400.0);
-        assert_eq!(command.fill_rect.color.r, 251);
-        assert_eq!(command.fill_rect.color.g, 146);
-        assert_eq!(command.fill_rect.color.b, 60);
-        assert_eq!(command.fill_rect.color.a, 255);
-    }
 
     #[test]
     fn converts_each_display_command_variant() {
@@ -255,9 +305,18 @@ mod tests {
                 font_size: 16.0,
                 color: CoreColor::rgb(9, 10, 11),
             }),
+            CoreDisplayCommand::FillPath(CoreFillPath {
+                points: vec![
+                    CorePoint { x: 1.0, y: 2.0 },
+                    CorePoint { x: 3.0, y: 4.0 },
+                    CorePoint { x: 5.0, y: 6.0 },
+                ],
+                contours: vec![0],
+                color: CoreColor::rgb(12, 13, 14),
+            }),
         ]);
 
-        assert_eq!(converted.commands.len(), 2);
+        assert_eq!(converted.commands.len(), 3);
 
         let border = &converted.commands[0];
         assert!(border.tag == DisplayCommandTag::DrawBorder);
@@ -273,6 +332,61 @@ mod tests {
         assert_eq!(text.draw_text.text, "Apricus");
         assert_eq!(text.draw_text.font_size, 16.0);
         assert_eq!(text.draw_text.color.b, 11);
+
+        let path = &converted.commands[2];
+        assert!(path.tag == DisplayCommandTag::FillPath);
+        assert_eq!(path.fill_path.points.len(), 3);
+        assert_eq!(path.fill_path.points[1].x, 3.0);
+        assert_eq!(path.fill_path.contours, vec![0]);
+        assert_eq!(path.fill_path.color.g, 13);
+    }
+
+    #[test]
+    fn render_html_draws_element_background_box() {
+        let display_list = render_html(
+            "<!doctype html><body style=\"margin: 0\"><div style=\"background-color: rgb(220, 40, 40); width: 100px; height: 50px; margin-left: 20px; margin-top: 30px;\"></div>",
+            400,
+            300,
+            0.0,
+            0.0,
+        );
+        let fill = display_list
+            .commands
+            .iter()
+            .find(|command| {
+                command.tag == DisplayCommandTag::FillRect
+                    && command.fill_rect.color.r == 220
+                    && command.fill_rect.color.g == 40
+            })
+            .expect("expected red background fill rect");
+        assert_eq!(fill.fill_rect.rect.x, 20.0);
+        assert_eq!(fill.fill_rect.rect.y, 30.0);
+        assert_eq!(fill.fill_rect.rect.width, 100.0);
+        assert_eq!(fill.fill_rect.rect.height, 50.0);
+        assert_eq!(fill.fill_rect.color.a, 255);
+    }
+
+    #[test]
+    fn render_html_scroll_offsets_commands() {
+        let html = "<!doctype html><body style=\"margin: 0\"><div style=\"background-color: blue; width: 10px; height: 10px; margin-top: 50px\"></div>";
+        let display_list = render_html(html, 200, 200, 0.0, 20.0);
+        let fill = display_list
+            .commands
+            .iter()
+            .find(|command| {
+                command.tag == DisplayCommandTag::FillRect && command.fill_rect.color.b == 255
+            })
+            .expect("expected blue fill rect");
+        assert_eq!(fill.fill_rect.rect.y, 30.0);
+    }
+
+    #[test]
+    fn render_html_handles_empty_dimensions_and_deep_markup() {
+        assert!(render_html("<p>x</p>", 0, 100, 0.0, 0.0).commands.is_empty());
+
+        let html = format!("<!doctype html>{}", "<div>".repeat(4000));
+        let display_list = render_html(&html, 200, 200, 0.0, 0.0);
+        assert!(display_list.commands.len() <= 64);
     }
 
     #[test]

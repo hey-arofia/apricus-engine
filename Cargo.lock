@@ -30,8 +30,10 @@ name = "apricus-ffi"
 version = "0.4.1"
 dependencies = [
  "apricus-core",
+ "apricus-css",
  "apricus-dom",
  "apricus-html",
+ "apricus-layout",
  "cxx",
  "cxx-build",
 ]
@@ -47,6 +49,7 @@ dependencies = [
 name = "apricus-layout"
 version = "0.4.1"
 dependencies = [
+ "apricus-core",
  "apricus-css",
  "apricus-dom",
  "apricus-html",

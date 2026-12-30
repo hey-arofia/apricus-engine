@@ -8,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <cairo.h>
 
@@ -117,6 +118,47 @@ void paint_draw_text(cairo_t* context, const apricus_ffi::DrawText& command) {
     cairo_show_text(context, text.c_str());
 }
 
+void paint_fill_path(cairo_t* context, const apricus_ffi::FillPath& command) {
+    if (command.points.size() < 3) {
+        return;
+    }
+
+    for (const apricus_ffi::Point& point : command.points) {
+        if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+            return;
+        }
+    }
+
+    std::vector<std::uint32_t> starts;
+    if (command.contours.empty()) {
+        starts.push_back(0);
+    } else {
+        for (std::uint32_t start : command.contours) {
+            if (start < command.points.size()) {
+                starts.push_back(start);
+            }
+        }
+    }
+
+    apply_color(context, command.color);
+    cairo_set_fill_rule(context, CAIRO_FILL_RULE_WINDING);
+    bool any_drawn = false;
+    for (const std::uint32_t start : starts) {
+        const apricus_ffi::Point& first = command.points[start];
+        cairo_move_to(context, first.x, first.y);
+        for (std::uint32_t index = start + 1; index < command.points.size(); ++index) {
+            const apricus_ffi::Point& point = command.points[index];
+            cairo_line_to(context, point.x, point.y);
+        }
+        cairo_close_path(context);
+        any_drawn = true;
+    }
+    if (any_drawn) {
+        cairo_fill(context);
+    }
+    cairo_set_fill_rule(context, CAIRO_FILL_RULE_WINDING);
+}
+
 std::uint8_t unpremultiply(std::uint8_t channel, std::uint8_t alpha) noexcept {
     if (alpha == 0) {
         return 0;
@@ -216,6 +258,9 @@ PixelBuffer Renderer::render(const apricus_ffi::DisplayList& display_list) const
             break;
         case apricus_ffi::DisplayCommandTag::DrawText:
             paint_draw_text(context.get(), command.draw_text);
+            break;
+        case apricus_ffi::DisplayCommandTag::FillPath:
+            paint_fill_path(context.get(), command.fill_path);
             break;
         default:
             break;

@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "apricus-ffi/src/lib.rs.h"
 #include "apricus/gfx/pixel_buffer.hpp"
@@ -62,22 +63,36 @@ apricus_ffi::DisplayCommand make_border_command() {
     return command;
 }
 
-void test_stub_render_matches_display_list() {
-    const apricus_ffi::DisplayList display_list = apricus_ffi::render_stub();
-    const Renderer renderer(800, 600);
+apricus_ffi::DisplayCommand make_triangle_path_command() {
+    apricus_ffi::DisplayCommand command{};
+    command.tag = apricus_ffi::DisplayCommandTag::FillPath;
+    command.fill_path.points.push_back(apricus_ffi::Point{10.0F, 10.0F});
+    command.fill_path.points.push_back(apricus_ffi::Point{90.0F, 10.0F});
+    command.fill_path.points.push_back(apricus_ffi::Point{50.0F, 90.0F});
+    command.fill_path.contours.push_back(0);
+    command.fill_path.color = apricus_ffi::Color{30, 160, 60, 255};
+    return command;
+}
+
+void test_render_html_document() {
+    const std::string html =
+        "<!doctype html><body style=\"margin: 0\"><div style=\"background-color: rgb(220, 40, "
+        "40); width: 100px; height: 50px; margin-left: 20px; margin-top: 30px;\"></div>";
+    const apricus_ffi::DisplayList display_list =
+        apricus_ffi::render_html(rust::Str(html.data(), html.size()), 200, 140, 0.0F, 0.0F);
+    const Renderer renderer(200, 140);
     const PixelBuffer pixels = renderer.render(display_list);
 
-    require(pixels.width() == 800, "unexpected buffer width");
-    require(pixels.height() == 600, "unexpected buffer height");
-    require(pixels.size_in_bytes() == 800U * 600U * 4U, "unexpected buffer size");
+    require(pixels.width() == 200, "unexpected buffer width");
+    require(pixels.height() == 140, "unexpected buffer height");
+    require(pixels.size_in_bytes() == 200U * 140U * 4U, "unexpected buffer size");
 
     require_pixel(pixels, 0, 0, 255, 255, 255, 255, "background pixel");
-    require_pixel(pixels, 99, 100, 255, 255, 255, 255, "pixel left of stub rectangle");
-    require_pixel(pixels, 100, 100, 251, 146, 60, 255, "top-left stub pixel");
-    require_pixel(pixels, 400, 300, 251, 146, 60, 255, "center stub pixel");
-    require_pixel(pixels, 699, 499, 251, 146, 60, 255, "bottom-right stub pixel");
-    require_pixel(pixels, 700, 499, 255, 255, 255, 255, "pixel right of stub rectangle");
-    require_pixel(pixels, 100, 500, 255, 255, 255, 255, "pixel below stub rectangle");
+    require_pixel(pixels, 19, 30, 255, 255, 255, 255, "pixel left of document box");
+    require_pixel(pixels, 20, 30, 220, 40, 40, 255, "top-left document box pixel");
+    require_pixel(pixels, 119, 79, 220, 40, 40, 255, "bottom-right document box pixel");
+    require_pixel(pixels, 120, 79, 255, 255, 255, 255, "pixel right of document box");
+    require_pixel(pixels, 20, 80, 255, 255, 255, 255, "pixel below document box");
 }
 
 void test_fill_rect_and_inside_border() {
@@ -96,8 +111,24 @@ void test_fill_rect_and_inside_border() {
     require_pixel(pixels, 121, 50, 255, 255, 255, 255, "outside right of border");
 }
 
+void test_fill_path_renders_triangle() {
+    apricus_ffi::DisplayList display_list{};
+    display_list.commands.push_back(make_triangle_path_command());
+
+    const Renderer renderer(100, 100);
+    const PixelBuffer pixels = renderer.render(display_list);
+
+    require_pixel(pixels, 50, 30, 30, 160, 60, 255, "triangle interior");
+    require_pixel(pixels, 5, 5, 255, 255, 255, 255, "outside triangle");
+    require_pixel(pixels, 50, 95, 255, 255, 255, 255, "below triangle");
+}
+
 void test_png_export_writes_rgba_png() {
-    const apricus_ffi::DisplayList display_list = apricus_ffi::render_stub();
+    const std::string html =
+        "<!doctype html><body style=\"margin: 0\"><div style=\"background-color: rgb(220, 40, "
+        "40); width: 32px; height: 32px;\"></div>";
+    const apricus_ffi::DisplayList display_list =
+        apricus_ffi::render_html(rust::Str(html.data(), html.size()), 64, 64, 0.0F, 0.0F);
     const Renderer renderer(64, 64);
     const PixelBuffer pixels = renderer.render(display_list);
     const std::filesystem::path output =
@@ -121,8 +152,9 @@ void test_png_export_writes_rgba_png() {
 
 int main() {
     try {
-        test_stub_render_matches_display_list();
+        test_render_html_document();
         test_fill_rect_and_inside_border();
+        test_fill_path_renders_triangle();
         test_png_export_writes_rgba_png();
         std::cout << "apricus_gfx_tests: all tests passed\n";
         return 0;

@@ -25,6 +25,12 @@ pub struct Rect {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FillRect {
     pub rect: Rect,
     pub color: Color,
@@ -47,51 +53,25 @@ pub struct DrawText {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct FillPath {
+    pub points: Vec<Point>,
+    pub contours: Vec<u32>,
+    pub color: Color,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum DisplayCommand {
     FillRect(FillRect),
     DrawBorder(DrawBorder),
     DrawText(DrawText),
+    FillPath(FillPath),
 }
 
 pub type DisplayList = Vec<DisplayCommand>;
 
-const STUB_RECT: Rect = Rect {
-    x: 100.0,
-    y: 100.0,
-    width: 600.0,
-    height: 400.0,
-};
-
-const STUB_COLOR: Color = Color::rgb(251, 146, 60);
-
-pub fn render_stub() -> DisplayList {
-    vec![DisplayCommand::FillRect(FillRect {
-        rect: STUB_RECT,
-        color: STUB_COLOR,
-    })]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stub_contains_single_hardcoded_rectangle() {
-        let display_list = render_stub();
-
-        assert_eq!(
-            display_list,
-            vec![DisplayCommand::FillRect(FillRect {
-                rect: Rect {
-                    x: 100.0,
-                    y: 100.0,
-                    width: 600.0,
-                    height: 400.0,
-                },
-                color: Color::rgba(251, 146, 60, 255),
-            })]
-        );
-    }
 
     #[test]
     fn color_constructors_set_alpha() {

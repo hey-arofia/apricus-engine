@@ -21,6 +21,8 @@ const UA_CSS: &str = "head, style, script, title, meta, link { display: none; } 
 
 const UA_QUIRKS_CSS: &str = "input:not([type=\"image\" i]), textarea { box-sizing: border-box; }";
 
+const UA_TYPOGRAPHY_CSS: &str = "body { margin: 8px; } b, strong { font-weight: bold; } i, em, cite, var { font-style: italic; } h1, h2, h3, h4, h5, h6 { font-weight: bold; margin-top: 0.67em; margin-bottom: 0.67em; } h1 { font-size: 2em; } h2 { font-size: 1.5em; } h3 { font-size: 1.17em; } h4 { font-size: 1em; } h5 { font-size: 0.83em; } h6 { font-size: 0.67em; } p, dl, blockquote, figure, pre { margin-top: 1em; margin-bottom: 1em; } ul, ol { margin-top: 1em; margin-bottom: 1em; padding-left: 40px; } pre { white-space: pre; font-family: monospace; } code, kbd, samp { font-family: monospace; } hr { display: block; margin-top: 0.5em; margin-bottom: 0.5em; border-top: 1px solid rgb(128, 128, 128); }";
+
 fn ua_stylesheet() -> &'static Stylesheet {
     static UA: OnceLock<Stylesheet> = OnceLock::new();
     UA.get_or_init(|| Stylesheet::parse(UA_CSS))
@@ -29,6 +31,11 @@ fn ua_stylesheet() -> &'static Stylesheet {
 fn ua_quirks_stylesheet() -> &'static Stylesheet {
     static UA_QUIRKS: OnceLock<Stylesheet> = OnceLock::new();
     UA_QUIRKS.get_or_init(|| Stylesheet::parse(UA_QUIRKS_CSS))
+}
+
+fn ua_typography_stylesheet() -> &'static Stylesheet {
+    static UA_TYPOGRAPHY: OnceLock<Stylesheet> = OnceLock::new();
+    UA_TYPOGRAPHY.get_or_init(|| Stylesheet::parse(UA_TYPOGRAPHY_CSS))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +146,13 @@ impl StyleResolver {
                     &mut rules,
                 );
             }
+            collect_sheet_rules(
+                ua_typography_stylesheet(),
+                Origin::UserAgent,
+                &self.media,
+                &mut order,
+                &mut rules,
+            );
         }
         for sheet in &self.user_sheets {
             collect_sheet_rules(sheet, Origin::User, &self.media, &mut order, &mut rules);

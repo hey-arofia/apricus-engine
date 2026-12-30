@@ -5,6 +5,8 @@ use apricus_css::style::ComputedStyleMap;
 use apricus_css::value::ViewportSize;
 use apricus_dom::{Document, NodeId, NodeKind, QuirksMode};
 
+const MAX_TREE_DEPTH: usize = 128;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Display {
     None,
@@ -400,7 +402,7 @@ pub(crate) fn build_structure(
     let mut top_level = Vec::new();
     let root_style = ComputedStyle::initial();
     for child in document.children(document.root()) {
-        append_dom_node(document, styles, &root_style, child, &mut top_level);
+        append_dom_node(document, styles, &root_style, child, 0, &mut top_level);
     }
     let root = if top_level.len() == 1 && top_level[0].is_block_level() {
         top_level.pop()
@@ -430,11 +432,15 @@ fn append_dom_node(
     styles: &ComputedStyleMap,
     parent_style: &ComputedStyle,
     node: NodeId,
+    depth: usize,
     output: &mut Vec<LayoutBox>,
 ) {
+    if depth > MAX_TREE_DEPTH {
+        return;
+    }
     match document.kind(node) {
         Some(NodeKind::Element(_)) => {
-            output.extend(build_element_boxes(document, styles, node));
+            output.extend(build_element_boxes(document, styles, node, depth));
         }
         Some(NodeKind::Text(text)) => {
             if text.is_empty() {
@@ -466,6 +472,7 @@ fn build_element_boxes(
     document: &Document,
     styles: &ComputedStyleMap,
     node: NodeId,
+    depth: usize,
 ) -> Vec<LayoutBox> {
     let Some(style) = styles.get(node).cloned() else {
         return Vec::new();
@@ -476,7 +483,7 @@ fn build_element_boxes(
     }
     let mut children = Vec::new();
     for child in document.children(node) {
-        append_dom_node(document, styles, &style, child, &mut children);
+        append_dom_node(document, styles, &style, child, depth + 1, &mut children);
     }
     if display.is_contents() {
         return children;
