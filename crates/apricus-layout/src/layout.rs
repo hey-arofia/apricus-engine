@@ -2,6 +2,7 @@ use crate::font::FontDatabase;
 use crate::geometry::{BoxGeometry, BoxSizing, Edges, Rect};
 use crate::inline::layout_inline_context;
 use crate::tree::{build_structure, BoxNode, Display, LayoutBox, LayoutTree};
+use apricus_core::ImageMap;
 use apricus_css::computed::ComputedStyle;
 use apricus_css::style::{ComputedStyleMap, StyleResolver};
 use apricus_css::value::ViewportSize;
@@ -93,7 +94,17 @@ pub fn compute_layout_with_fonts(
     viewport: ViewportSize,
     fonts: &FontDatabase,
 ) -> LayoutTree {
-    let mut tree = build_structure(document, styles, viewport);
+    compute_layout_with_resources(document, styles, viewport, fonts, &ImageMap::new())
+}
+
+pub fn compute_layout_with_resources(
+    document: &Document,
+    styles: &ComputedStyleMap,
+    viewport: ViewportSize,
+    fonts: &FontDatabase,
+    images: &ImageMap,
+) -> LayoutTree {
+    let mut tree = build_structure(document, styles, viewport, images);
     layout_tree(&mut tree, fonts);
     tree
 }
@@ -145,6 +156,114 @@ fn layout_tree(tree: &mut LayoutTree, fonts: &FontDatabase) {
     let metrics = layout_box(root, cb, flags, true, fonts);
     let dx = root.box_node().used_margins.left;
     root.translate(dx, metrics.margin_top);
+    let viewport_rect = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+    place_out_of_flow(root, viewport_rect, viewport, flags, fonts);
+}
+
+fn place_out_of_flow(
+    layout: &mut LayoutBox,
+    inherited_cb: Rect,
+    viewport: ViewportSize,
+    flags: LayoutFlags,
+    fonts: &FontDatabase,
+) {
+    let viewport_rect = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+    let position = layout
+        .box_node()
+        .style
+        .position
+        .trim()
+        .to_ascii_lowercase();
+    let padding_box = layout.box_node().geometry.padding_box;
+    let content_box = layout.box_node().geometry.content_box;
+    let child_cb = if position == "static" {
+        inherited_cb
+    } else {
+        padding_box
+    };
+    let mut children = std::mem::take(layout.children_mut());
+    for child in children.iter_mut() {
+        let child_position = child
+            .box_node()
+            .style
+            .position
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(child_position.as_str(), "absolute" | "fixed") {
+            let containing = if child_position == "fixed" {
+                viewport_rect
+            } else {
+                child_cb
+            };
+            prepare_absolute_size(child, &containing);
+            let cb = ContainingBlock {
+                width: containing.width,
+                height: Some(containing.height),
+                quirky_height: Some(containing.height),
+            };
+            let node = child.box_node_mut();
+            layout_block_node(node, cb, flags, false, true, fonts);
+            let style = child.box_node().style.clone();
+            let geometry = child.box_node().geometry.border_box;
+            let left = resolve_offset(&style, "left", containing.width);
+            let right = resolve_offset(&style, "right", containing.width);
+            let top = resolve_offset(&style, "top", containing.height);
+            let bottom = resolve_offset(&style, "bottom", containing.height);
+            let x = if let Some(left) = left {
+                containing.x + left
+            } else if let Some(right) = right {
+                containing.right() - geometry.width - right
+            } else {
+                containing.x
+            };
+            let y = if let Some(top) = top {
+                containing.y + top
+            } else if let Some(bottom) = bottom {
+                containing.bottom() - geometry.height - bottom
+            } else {
+                containing.y
+            };
+            child.translate(x, y);
+            place_out_of_flow(child, containing, viewport, flags, fonts);
+        } else {
+            if child_position == "relative" {
+                let style = &child.box_node().style;
+                let dx = resolve_offset(style, "left", content_box.width)
+                    .or_else(|| resolve_offset(style, "right", content_box.width).map(|v| -v))
+                    .unwrap_or(0.0);
+                let dy = resolve_offset(style, "top", content_box.height)
+                    .or_else(|| resolve_offset(style, "bottom", content_box.height).map(|v| -v))
+                    .unwrap_or(0.0);
+                child.translate(dx, dy);
+            }
+            place_out_of_flow(child, child_cb, viewport, flags, fonts);
+        }
+    }
+    *layout.children_mut() = children;
+}
+
+fn prepare_absolute_size(layout: &mut LayoutBox, containing: &Rect) {
+    let style = &mut layout.box_node_mut().style;
+    let left = resolve_offset(style, "left", containing.width);
+    let right = resolve_offset(style, "right", containing.width);
+    let top = resolve_offset(style, "top", containing.height);
+    let bottom = resolve_offset(style, "bottom", containing.height);
+    if matches!(parse_length_value(&style.get_property("width")), LengthValue::Auto) {
+        if let (Some(left), Some(right)) = (left, right) {
+            let width = (containing.width - left - right).max(0.0);
+            style.values.insert("width".to_owned(), format!("{width}px"));
+        }
+    }
+    if matches!(parse_length_value(&style.get_property("height")), LengthValue::Auto) {
+        if let (Some(top), Some(bottom)) = (top, bottom) {
+            let height = (containing.height - top - bottom).max(0.0);
+            style.values.insert("height".to_owned(), format!("{height}px"));
+        }
+    }
+}
+
+fn resolve_offset(style: &ComputedStyle, property: &str, base: f64) -> Option<f64> {
+    resolve_length(parse_length_value(&style.get_property(property)), Some(base))
 }
 
 fn layout_box(
@@ -204,6 +323,7 @@ fn layout_block_node(
     } else {
         None
     };
+    let intrinsic_width = node.intrinsic_size.and_then(|(width, _)| width);
     let (content_width, margin_left, margin_right) = compute_horizontal(
         &node.style,
         cb.width,
@@ -212,6 +332,7 @@ fn layout_block_node(
         width_sizing,
         shrink_to_fit,
         preferred,
+        intrinsic_width,
     );
     let content_x = borders.left + paddings.left;
     let content_y = borders.top + paddings.top;
@@ -263,8 +384,24 @@ fn layout_block_node(
         }
     };
     let has_block_children = node.children.iter().any(LayoutBox::is_block_level);
+    let is_flex = matches!(display, Display::Flex | Display::InlineFlex);
     let (intrinsic_height, effective_top, effective_bottom, children_through) =
-        if has_block_children {
+        if is_flex {
+            let root_style = node.style.clone();
+            let result = layout_flex_children(
+                &mut node.children,
+                content_width,
+                specified_content_height,
+                content_x,
+                content_y,
+                &root_style,
+                child_cb,
+                flags,
+                fonts,
+            );
+            node.baseline = None;
+            (result.height, own_margin_top, own_margin_bottom, false)
+        } else if has_block_children {
             let flow = layout_block_children(
                 &mut node.children,
                 child_cb,
@@ -301,11 +438,16 @@ fn layout_block_node(
             node.baseline = None;
             (0.0, own_margin_top, own_margin_bottom, true)
         };
+    let auto_height = node
+        .intrinsic_size
+        .and_then(|(_, height)| height)
+        .filter(|height| *height > 0.0)
+        .unwrap_or(intrinsic_height);
     let mut content_height = if let Some(height) = specified_content_height {
         height
     } else {
         clamp_height_content(
-            intrinsic_height,
+            auto_height,
             &node.style,
             &display,
             cb,
@@ -349,6 +491,215 @@ fn layout_block_node(
     }
 }
 
+fn parse_gap(value: &str, base: f64) -> f64 {
+    match parse_length_value(value) {
+        LengthValue::Px(px) => px.max(0.0),
+        LengthValue::Percent(percent) => (base * percent / 100.0).max(0.0),
+        _ => 0.0,
+    }
+}
+
+fn layout_flex_children(
+    children: &mut [LayoutBox],
+    content_width: f64,
+    specified_height: Option<f64>,
+    content_x: f64,
+    content_y: f64,
+    style: &ComputedStyle,
+    cb: ContainingBlock,
+    flags: LayoutFlags,
+    fonts: &FontDatabase,
+) -> FlowResult {
+    if children.is_empty() {
+        return FlowResult {
+            height: 0.0,
+            effective_top: 0.0,
+            effective_bottom: 0.0,
+            all_through: true,
+        };
+    }
+    let direction = style.get_property("flex-direction").trim().to_ascii_lowercase();
+    let is_column = direction == "column" || direction == "column-reverse";
+    let reverse = direction.ends_with("reverse");
+    let justify = style.get_property("justify-content").trim().to_ascii_lowercase();
+    let align = style.get_property("align-items").trim().to_ascii_lowercase();
+    let column_gap = parse_gap(&style.get_property("column-gap"), content_width);
+    let row_gap = parse_gap(&style.get_property("row-gap"), content_width);
+
+    for child in children.iter_mut() {
+        let position = child
+            .box_node()
+            .style
+            .position
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(position.as_str(), "absolute" | "fixed") {
+            continue;
+        }
+        let stretch_column = is_column
+            && !matches!(align.as_str(), "center" | "flex-end" | "end" | "flex-start" | "start");
+        let item_cb = if is_column {
+            ContainingBlock {
+                width: content_width,
+                height: specified_height,
+                quirky_height: specified_height,
+            }
+        } else {
+            cb
+        };
+        let node = child.box_node_mut();
+        layout_block_node(node, item_cb, flags, false, !stretch_column || !is_column, fonts);
+    }
+
+    struct FlexItem {
+        main: f64,
+        cross: f64,
+        start_margin: f64,
+        cross_margin_start: f64,
+    }
+    let items: Vec<FlexItem> = children
+        .iter()
+        .filter(|child| {
+            let position = child
+                .box_node()
+                .style
+                .position
+                .trim()
+                .to_ascii_lowercase();
+            !matches!(position.as_str(), "absolute" | "fixed")
+        })
+        .map(|child| {
+            let node = child.box_node();
+            let geometry = node.geometry.border_box;
+            let margins = node.used_margins;
+            if is_column {
+                FlexItem {
+                    main: geometry.height + margins.top + margins.bottom,
+                    cross: geometry.width + margins.left + margins.right,
+                    start_margin: margins.top,
+                    cross_margin_start: margins.left,
+                }
+            } else {
+                FlexItem {
+                    main: geometry.width + margins.left + margins.right,
+                    cross: geometry.height + margins.top + margins.bottom,
+                    start_margin: margins.left,
+                    cross_margin_start: margins.top,
+                }
+            }
+        })
+        .collect();
+    let item_count = items.len();
+    let gap = if is_column { row_gap } else { column_gap };
+    let total_main: f64 = items.iter().map(|item| item.main).sum::<f64>()
+        + gap * (item_count.saturating_sub(1)) as f64;
+    let main_available = if is_column {
+        specified_height.unwrap_or(total_main)
+    } else {
+        content_width
+    };
+    let free = (main_available - total_main).max(0.0);
+    let (start_offset, extra_gap) = match justify.as_str() {
+        "center" => (free / 2.0, 0.0),
+        "flex-end" | "end" | "right" => (free, 0.0),
+        "space-between" if item_count > 1 => (0.0, free / (item_count - 1) as f64),
+        "space-around" if item_count > 0 => {
+            let share = free / item_count as f64;
+            (share / 2.0, share)
+        }
+        "space-evenly" if item_count > 0 => {
+            let share = free / (item_count + 1) as f64;
+            (share, share)
+        }
+        _ => (0.0, 0.0),
+    };
+    let max_cross = items.iter().map(|item| item.cross).fold(0.0, f64::max);
+    let cross_available = if is_column {
+        content_width
+    } else {
+        specified_height.unwrap_or(max_cross)
+    };
+    let mut cursor = start_offset;
+    if !reverse {
+        let mut item_iter = items.iter();
+        for child in children.iter_mut() {
+            let position = child
+                .box_node()
+                .style
+                .position
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(position.as_str(), "absolute" | "fixed") {
+                continue;
+            }
+            let item = item_iter.next().unwrap();
+            let cross_offset = match align.as_str() {
+                "center" => ((cross_available - item.cross) / 2.0).max(0.0),
+                "flex-end" | "end" => (cross_available - item.cross).max(0.0),
+                _ => 0.0,
+            };
+            let (dx, dy) = if is_column {
+                (
+                    content_x + cross_offset + item.cross_margin_start,
+                    content_y + cursor + item.start_margin,
+                )
+            } else {
+                (
+                    content_x + cursor + item.start_margin,
+                    content_y + cross_offset + item.cross_margin_start,
+                )
+            };
+            child.translate(dx, dy);
+            cursor += item.main + gap + extra_gap;
+        }
+    } else {
+        let mut cursor_end = main_available - start_offset;
+        let mut item_iter = items.iter().rev();
+        for child in children.iter_mut().rev() {
+            let position = child
+                .box_node()
+                .style
+                .position
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(position.as_str(), "absolute" | "fixed") {
+                continue;
+            }
+            let item = item_iter.next().unwrap();
+            let cross_offset = match align.as_str() {
+                "center" => ((cross_available - item.cross) / 2.0).max(0.0),
+                "flex-end" | "end" => (cross_available - item.cross).max(0.0),
+                _ => 0.0,
+            };
+            cursor_end -= item.main;
+            let (dx, dy) = if is_column {
+                (
+                    content_x + cross_offset + item.cross_margin_start,
+                    content_y + cursor_end + item.start_margin,
+                )
+            } else {
+                (
+                    content_x + cursor_end + item.start_margin,
+                    content_y + cross_offset + item.cross_margin_start,
+                )
+            };
+            child.translate(dx, dy);
+            cursor_end -= gap + extra_gap;
+        }
+    }
+    let height = if is_column {
+        total_main
+    } else {
+        max_cross
+    };
+    FlowResult {
+        height: height.max(0.0),
+        effective_top: 0.0,
+        effective_bottom: 0.0,
+        all_through: false,
+    }
+}
+
 fn layout_block_children(
     children: &mut [LayoutBox],
     child_cb: ContainingBlock,
@@ -369,6 +720,15 @@ fn layout_block_children(
     let mut effective_bottom = own_margin_bottom;
     let mut all_through = true;
     for child in children.iter_mut() {
+        let position_value = child
+            .box_node()
+            .style
+            .position
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(position_value.as_str(), "absolute" | "fixed") {
+            continue;
+        }
         let metrics = layout_box(child, child_cb, flags, false, fonts);
         let margin_left = child.box_node().used_margins.left;
         let margin_top = metrics.margin_top;
@@ -692,6 +1052,7 @@ fn compute_horizontal(
     sizing: BoxSizing,
     shrink_to_fit: bool,
     preferred: Option<f64>,
+    intrinsic_width: Option<f64>,
 ) -> (f64, f64, f64) {
     let horizontal_edges = borders.horizontal() + paddings.horizontal();
     let (left_auto, left_value) = resolve_margin(&style.get_property("margin-left"), cb_width);
@@ -722,7 +1083,9 @@ fn compute_horizontal(
         let margin_left = if left_auto { 0.0 } else { left_value };
         let margin_right = if right_auto { 0.0 } else { right_value };
         let available = (cb_width - horizontal_edges - margin_left - margin_right).max(0.0);
-        let mut content = if shrink_to_fit {
+        let mut content = if let Some(intrinsic_width) = intrinsic_width {
+            intrinsic_width.max(0.0)
+        } else if shrink_to_fit {
             let preferred_content = preferred
                 .map(|preferred| (preferred - horizontal_edges).max(0.0))
                 .unwrap_or(available);

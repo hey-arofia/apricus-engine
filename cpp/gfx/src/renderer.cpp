@@ -159,6 +159,64 @@ void paint_fill_path(cairo_t* context, const apricus_ffi::FillPath& command) {
     cairo_set_fill_rule(context, CAIRO_FILL_RULE_WINDING);
 }
 
+void paint_draw_image(cairo_t* context, const apricus_ffi::DrawImage& command) {
+    if (!is_drawable(command.rect) || command.pixel_width == 0 || command.pixel_height == 0) {
+        return;
+    }
+    const std::size_t pixel_count =
+        static_cast<std::size_t>(command.pixel_width) * command.pixel_height;
+    if (command.pixels.size() < pixel_count * 4U) {
+        return;
+    }
+
+    SurfacePtr surface(cairo_image_surface_create(
+        CAIRO_FORMAT_ARGB32,
+        static_cast<int>(command.pixel_width),
+        static_cast<int>(command.pixel_height)));
+    if (cairo_surface_status(surface.get()) != CAIRO_STATUS_SUCCESS) {
+        return;
+    }
+    std::uint8_t* destination = cairo_image_surface_get_data(surface.get());
+    const int stride = cairo_image_surface_get_stride(surface.get());
+    const std::uint8_t* source = command.pixels.data();
+    for (std::uint32_t row = 0; row < command.pixel_height; ++row) {
+        std::uint8_t* output = destination + static_cast<std::size_t>(row) * stride;
+        for (std::uint32_t column = 0; column < command.pixel_width; ++column) {
+            const std::uint8_t* pixel = source + (static_cast<std::size_t>(row) * command.pixel_width + column) * 4U;
+            const unsigned alpha = pixel[3];
+            const std::uint8_t red = static_cast<std::uint8_t>((pixel[0] * alpha + 127U) / 255U);
+            const std::uint8_t green = static_cast<std::uint8_t>((pixel[1] * alpha + 127U) / 255U);
+            const std::uint8_t blue = static_cast<std::uint8_t>((pixel[2] * alpha + 127U) / 255U);
+            std::uint8_t* target = output + static_cast<std::size_t>(column) * 4U;
+            if constexpr (std::endian::native == std::endian::little) {
+                target[0] = blue;
+                target[1] = green;
+                target[2] = red;
+                target[3] = static_cast<std::uint8_t>(alpha);
+            } else {
+                target[0] = static_cast<std::uint8_t>(alpha);
+                target[1] = red;
+                target[2] = green;
+                target[3] = blue;
+            }
+        }
+    }
+    cairo_surface_mark_dirty(surface.get());
+
+    cairo_save(context);
+    cairo_translate(context, command.rect.x, command.rect.y);
+    cairo_scale(
+        context,
+        static_cast<double>(command.rect.width) / command.pixel_width,
+        static_cast<double>(command.rect.height) / command.pixel_height);
+    cairo_set_source_surface(context, surface.get(), 0.0, 0.0);
+    cairo_pattern_set_filter(cairo_get_source(context), CAIRO_FILTER_BILINEAR);
+    cairo_pattern_set_extend(cairo_get_source(context), CAIRO_EXTEND_PAD);
+    cairo_rectangle(context, 0.0, 0.0, command.pixel_width, command.pixel_height);
+    cairo_fill(context);
+    cairo_restore(context);
+}
+
 std::uint8_t unpremultiply(std::uint8_t channel, std::uint8_t alpha) noexcept {
     if (alpha == 0) {
         return 0;
@@ -261,6 +319,9 @@ PixelBuffer Renderer::render(const apricus_ffi::DisplayList& display_list) const
             break;
         case apricus_ffi::DisplayCommandTag::FillPath:
             paint_fill_path(context.get(), command.fill_path);
+            break;
+        case apricus_ffi::DisplayCommandTag::DrawImage:
+            paint_draw_image(context.get(), command.draw_image);
             break;
         default:
             break;

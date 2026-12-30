@@ -155,12 +155,14 @@ Windowed preview:
 
 ```sh
 ./build/apricus --window page.html --width 800 --height 600
+# The window keeps a live page: clicks go to page scripts, scrolling re-renders, and resizing reflows.
 ```
 
 On Windows, run:
 
 ```sh
 ./build/apricus.exe --window page.html --width 800 --height 600
+# The window keeps a live page: clicks go to page scripts, scrolling re-renders, and resizing reflows.
 ```
 
 The shell renders HTML documents end to end: `apricus-html` parses the markup, `apricus-css` resolves styles, `apricus-layout` builds the layout tree, shapes text, and paints a display list of rectangles and glyph outlines, and the Cairo renderer rasterizes that list. Input files are limited to 64 MiB, and layout tree depth is capped so deeply nested markup cannot exhaust the stack. Script execution is not implemented yet.

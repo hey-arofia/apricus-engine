@@ -484,6 +484,34 @@ fn parse_raw_value(tokens: &[Token]) -> Option<SpecValue> {
     if trimmed.is_empty() {
         return None;
     }
+    if let Some((name, args)) = function_parts(trimmed) {
+        let lower = name.to_ascii_lowercase();
+        let allowed = matches!(
+            lower.as_str(),
+            "url" | "image-set" | "-webkit-image-set" | "linear-gradient"
+                | "radial-gradient" | "repeating-linear-gradient" | "repeating-radial-gradient"
+                | "calc" | "var"
+        );
+        if allowed {
+            if lower == "url" {
+                if let Some(argument) = single_token(args) {
+                    match &argument.kind {
+                        TokenKind::String(value) => {
+                            return Some(SpecValue::StringValue(format!(
+                                "url(\"{}\")",
+                                value.replace('"', "\\\"")
+                            )));
+                        }
+                        TokenKind::Url(value) | TokenKind::Ident(value) => {
+                            return Some(SpecValue::StringValue(format!("url({value})")));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Some(SpecValue::StringValue(serialize_tokens(trimmed)));
+        }
+    }
     if let Some(token) = single_token(trimmed) {
         let valid = match &token.kind {
             TokenKind::Ident(_) | TokenKind::Url(_) | TokenKind::String(_) => true,
@@ -791,7 +819,8 @@ pub fn expand_declaration(
         "display" | "position" | "visibility" | "float" | "clear" | "text-align"
         | "text-transform" | "white-space" | "overflow" | "overflow-x" | "overflow-y"
         | "box-sizing" | "cursor" | "direction" | "border-collapse" | "list-style-type"
-        | "pointer-events" => parse_keyword_property(tokens)
+        | "pointer-events" | "flex-direction" | "flex-wrap" | "justify-content"
+        | "align-items" | "align-self" | "align-content" => parse_keyword_property(tokens)
             .map(|value| vec![(name.clone(), value)])
             .unwrap_or_default(),
         "content" => parse_content_property(tokens)
@@ -853,6 +882,11 @@ pub fn expand_declaration(
         "column-gap" | "row-gap" => keyword_or_distance(tokens, &["normal"], true, viewport)
             .map(|value| vec![(name.clone(), value)])
             .unwrap_or_default(),
+        "gap" => expand_pair_shorthand(
+            tokens,
+            |component| keyword_or_distance(component, &["normal"], true, viewport),
+            ["row-gap", "column-gap"],
+        ),
         "column-rule-width" => {
             parse_width_property(tokens, false, false, viewport)
                 .map(|value| vec![(name.clone(), value)])

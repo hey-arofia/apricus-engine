@@ -1,8 +1,14 @@
-# Apricus Engine v0.4.1
+# Apricus Engine v1.0.0
 
-Apricus Engine is an experimental browser engine written in Rust and C++20. It combines a cache-friendly arena DOM, a WHATWG HTML5 tokenizer and tree builder, a CSS parser with selector matching, cascade, and computed styles, a layout engine with formatting trees and box model geometry, a Cairo-based software renderer, and a small SDL2 preview shell behind a `cxx` FFI boundary.
+Apricus Engine is an embeddable browser engine written in Rust and C++20. It combines a cache-friendly arena DOM, a WHATWG HTML5 tokenizer and tree builder, a CSS parser with selector matching, cascade, and computed styles, a layout engine with formatting trees and box model geometry, an embedded JavaScript engine with DOM bindings, a Cairo-based software renderer, and a small SDL2 preview shell behind a `cxx` FFI boundary.
 
-The DOM, HTML parsing, CSS style computation, layout engine, and software rendering stacks are connected end to end. HTML documents are parsed, styled, laid out, converted into a display list of backgrounds, borders, and shaped glyph outlines, and rasterized to a pixel buffer or PNG image. The pipeline is verified against the html5lib test suites, vendored Web Platform Tests fixtures, and focused layout, painting, and graphics tests.
+The DOM, HTML parsing, CSS style computation, layout engine, scripting, and software rendering stacks are connected end to end. HTML documents are parsed, scripted, styled, laid out, converted into a display list of backgrounds, borders, images, and shaped glyph outlines, and rasterized to a pixel buffer or PNG image. The pipeline is verified against the html5lib test suites, vendored Web Platform Tests fixtures, and focused layout, scripting, painting, and graphics tests.
+
+## Status and Limits
+
+This release is usable as a small embeddable engine. A browser can load a document, run its scripts, render it, send clicks, resize the viewport, scroll, and evaluate scripts through the `Page` API and the C++ FFI (`new_page`, `page_render`, `page_click`, `page_eval`, and related methods).
+
+It does not match Chromium or Gecko. Network access is supplied by the host through the `ResourceLoader` trait; the shell and FFI use a local file loader. The DOM and Web APIs cover common element, style, event, and timer operations, not the full browser API. Layout supports block, inline, basic flexbox, replaced elements, forms, lists, relative positioning, and basic absolute and fixed positioning. It does not fully implement tables as multi-column grids, floats, grid layout, animations, or web fonts. Some modern sites will render differently or fail scripts that use unimplemented APIs.
 
 ## Current Capabilities
 
@@ -37,6 +43,10 @@ The DOM, HTML parsing, CSS style computation, layout engine, and software render
   - Unit tests plus Web Platform Tests harnesses for selectors and quirks-mode behavior
 - Layout engine (`apricus-layout`)
   - Layout tree construction from computed styles with `BlockNode`, `InlineNode`, `AnonymousBlock`, and `TableWrapper` boxes
+  - Basic flexbox layout with row and column directions, reverse order, `gap`, `justify-content`, and `align-items`
+  - Replaced element sizing for images, form controls, and media elements, including HTML `width` and `height` attributes and image aspect ratios
+  - Relative positioning and basic absolute and fixed positioning with `top`, `right`, `bottom`, and `left` offsets
+  - List item markers for disc, circle, square, decimal, and alphabetic list styles
   - `display: none` omission, `display: contents` flattening, and anonymous block grouping for inline runs between block-level siblings
   - Box model geometry for content, padding, border, and margin boxes with `content-box` and `border-box` sizing
   - Percentage padding and margin resolution, min/max constraints, and resolved auto margins
@@ -54,7 +64,8 @@ The DOM, HTML parsing, CSS style computation, layout engine, and software render
   - Integration helpers that compute styles and layout trees from HTML documents or existing computed style maps, including `*_with_fonts` variants for deterministic font databases
   - Focused tests for nested geometry, box sizing, margin collapsing, auto margins, formatting trees, shaping and font fallback, inline layout and fragment splitting, alignment, min/max constraints, and quirks behavior
 - Rendering and shell
-  - Cairo ARGB32 rasterization to straight RGBA8 pixel buffers
+  - Image decoding for PNG, JPEG, GIF, and WebP, used by `<img>` and CSS `background-image`
+  - Cairo ARGB32 rasterization to straight RGBA8 pixel buffers, including scaled image drawing
   - PNG output via libpng
   - Resizable SDL2 window with 60 FPS pacing, reflow on resize, and wheel scrolling
   - Headless, windowed, and DOM dump modes with configurable viewport dimensions
@@ -64,6 +75,7 @@ The DOM, HTML parsing, CSS style computation, layout engine, and software render
   - Text painted from shaped glyph outlines using the same font faces selected during layout
   - Layout tree depth limit that prevents stack exhaustion on maliciously nested markup
 - Page engine and scripting (`apricus-engine`)
+  - Live `Page` API for loading, rendering, resizing, scrolling, clicking elements, evaluating scripts, reading the title, and dumping the DOM
   - Resource loading from files, memory, and `data:` URLs with URL resolution
   - Linked, imported, inline, and `@supports`/`@media` stylesheet collection in document order
   - JavaScript execution through an embedded ECMAScript engine (Boa) with Annex B legacy syntax support
@@ -76,6 +88,7 @@ The DOM, HTML parsing, CSS style computation, layout engine, and software render
   - C++ bindings generated with `cxx`
   - Display command conversion from idiomatic Rust enums to a C++-friendly tagged representation, including filled vector paths for glyph outlines
   - `render_html` entry point that runs parsing, styling, layout, and painting for the shell
+  - Stateful `PageState` FFI for live rendering, resizing, scrolling, clicking, script evaluation, DOM dumps, and script diagnostics
   - Viewport state and hooks exposed through the FFI layer
 
 ## Building and Testing

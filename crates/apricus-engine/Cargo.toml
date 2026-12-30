@@ -13,4 +13,5 @@ apricus-dom = { path = "../apricus-dom" }
 apricus-html = { path = "../apricus-html" }
 apricus-layout = { path = "../apricus-layout" }
 boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 url = "2"

@@ -60,12 +60,30 @@ pub struct FillPath {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct DrawImage {
+    pub rect: Rect,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum DisplayCommand {
     FillRect(FillRect),
     DrawBorder(DrawBorder),
     DrawText(DrawText),
     FillPath(FillPath),
+    DrawImage(DrawImage),
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageResource {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+pub type ImageMap = std::collections::HashMap<String, ImageResource>;
 
 pub type DisplayList = Vec<DisplayCommand>;
 

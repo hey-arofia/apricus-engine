@@ -2,8 +2,10 @@ use crate::font::FontDatabase;
 use crate::geometry::{BoxGeometry, Edges, Rect};
 use crate::tree::{LayoutBox, LayoutTree};
 use apricus_core::{
-    Color, DisplayCommand, DisplayList, FillPath, FillRect, Point,
+    Color, DisplayCommand, DisplayList, DrawImage, DrawText, FillPath, FillRect, ImageResource,
+    Point,
 };
+use std::sync::Arc;
 use apricus_css::color::Color as CssColor;
 use apricus_css::computed::ComputedStyle;
 use std::collections::{HashMap, HashSet};
@@ -222,10 +224,16 @@ impl Painter {
             if is_element {
                 if node.fragments.is_empty() {
                     self.paint_background(style, &node.geometry);
+                    if let Some(background) = &node.background_image {
+                        self.paint_image_resource(background, &node.geometry.border_box);
+                    }
                     self.paint_borders(style, &node.used_borders, &node.geometry, true, true);
                 } else {
                     for fragment in &node.fragments {
                         self.paint_background(style, &fragment.geometry);
+                        if let Some(background) = &node.background_image {
+                            self.paint_image_resource(background, &fragment.geometry.border_box);
+                        }
                         self.paint_fragment_borders(
                             style,
                             &node.used_borders,
@@ -234,6 +242,14 @@ impl Painter {
                             fragment.end,
                         );
                     }
+                }
+                if let Some(image) = &node.image {
+                    if let Some(resource) = &image.resource {
+                        self.paint_image_resource(resource, &node.geometry.content_box);
+                    }
+                }
+                if let Some(marker) = &node.list_marker {
+                    self.paint_list_marker(node, marker);
                 }
             }
             self.paint_text(node);
@@ -308,10 +324,112 @@ impl Painter {
         }));
     }
 
+    fn paint_list_marker(&mut self, node: &crate::tree::BoxNode, marker: &str) {
+        let color = core_color(node.style.color);
+        if color.a == 0 {
+            return;
+        }
+        let font_size = node.style.font_size.max(8.0);
+        let content = &node.geometry.content_box;
+        let cx = content.x - font_size * 0.7;
+        let cy = content.y + font_size * 0.55;
+        match marker {
+            "disc" | "circle" => {
+                let radius = font_size * 0.18;
+                let mut points = Vec::with_capacity(16);
+                for step in 0..16u32 {
+                    let angle = std::f64::consts::TAU * f64::from(step) / 16.0;
+                    points.push(Point {
+                        x: (cx - self.scroll_x + radius * angle.cos()) as f32,
+                        y: (cy - self.scroll_y + radius * angle.sin()) as f32,
+                    });
+                }
+                self.commands.push(DisplayCommand::FillPath(FillPath {
+                    points,
+                    contours: vec![0],
+                    color,
+                }));
+            }
+            "square" => {
+                let radius = font_size * 0.16;
+                self.commands.push(DisplayCommand::FillRect(FillRect {
+                    rect: self.core_rect(&Rect::new(
+                        cx - radius,
+                        cy - radius,
+                        radius * 2.0,
+                        radius * 2.0,
+                    )),
+                    color,
+                }));
+            }
+            _ => {
+                self.commands.push(DisplayCommand::DrawText(DrawText {
+                    x: (content.x - font_size * (0.35 + marker.len() as f64 * 0.4)) as f32,
+                    y: (content.y + font_size * 0.85 - self.scroll_y) as f32,
+                    text: marker.to_owned(),
+                    font_size: font_size as f32,
+                    color,
+                }));
+            }
+        }
+    }
+
+    fn paint_image_resource(&mut self, resource: &Arc<ImageResource>, rect: &Rect) {
+        if rect.width <= 0.0 || rect.height <= 0.0 || resource.width == 0 || resource.height == 0 {
+            return;
+        }
+        let expected = resource.width as usize * resource.height as usize * 4;
+        if resource.pixels.len() < expected {
+            return;
+        }
+        self.commands.push(DisplayCommand::DrawImage(DrawImage {
+            rect: self.core_rect(rect),
+            pixel_width: resource.width,
+            pixel_height: resource.height,
+            pixels: resource.pixels.clone(),
+        }));
+    }
+
     fn paint_text(&mut self, node: &crate::tree::BoxNode) {
         let color = core_color(node.style.color);
         if color.a == 0 {
             return;
+        }
+        let decoration = node
+            .style
+            .get_property("text-decoration-line")
+            .to_ascii_lowercase();
+        let decoration = if decoration.is_empty() || decoration == "none" {
+            node.style.get_property("text-decoration").to_ascii_lowercase()
+        } else {
+            decoration
+        };
+        if !node.text_fragments.is_empty() && decoration != "none" && !decoration.is_empty() {
+            let thickness = (node.style.font_size / 14.0).max(1.0);
+            for fragment in &node.text_fragments {
+                let rect = &fragment.rect;
+                if decoration.contains("underline") {
+                    let y = fragment.baseline + fragment.descent * 0.45;
+                    self.commands.push(DisplayCommand::FillRect(FillRect {
+                        rect: self.core_rect(&Rect::new(rect.x, y, rect.width, thickness)),
+                        color,
+                    }));
+                }
+                if decoration.contains("line-through") {
+                    let y = fragment.baseline - node.style.font_size * 0.3;
+                    self.commands.push(DisplayCommand::FillRect(FillRect {
+                        rect: self.core_rect(&Rect::new(rect.x, y, rect.width, thickness)),
+                        color,
+                    }));
+                }
+                if decoration.contains("overline") {
+                    let y = rect.y.max(0.0);
+                    self.commands.push(DisplayCommand::FillRect(FillRect {
+                        rect: self.core_rect(&Rect::new(rect.x, y, rect.width, thickness)),
+                        color,
+                    }));
+                }
+            }
         }
         let font_size = node.style.font_size;
         for fragment in &node.text_fragments {

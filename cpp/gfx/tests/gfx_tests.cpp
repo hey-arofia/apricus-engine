@@ -41,7 +41,9 @@ void require_pixel(
         && pixel[3] == alpha;
     if (!matches) {
         std::string detail = message;
-        detail += " at (" + std::to_string(x) + ", " + std::to_string(y) + ")";
+        detail += " at (" + std::to_string(x) + ", " + std::to_string(y) + ") got ("
+            + std::to_string(pixel[0]) + ", " + std::to_string(pixel[1]) + ", "
+            + std::to_string(pixel[2]) + ", " + std::to_string(pixel[3]) + ")";
         throw std::runtime_error(detail);
     }
 }
@@ -71,6 +73,19 @@ apricus_ffi::DisplayCommand make_triangle_path_command() {
     command.fill_path.points.push_back(apricus_ffi::Point{50.0F, 90.0F});
     command.fill_path.contours.push_back(0);
     command.fill_path.color = apricus_ffi::Color{30, 160, 60, 255};
+    return command;
+}
+
+apricus_ffi::DisplayCommand make_image_command() {
+    apricus_ffi::DisplayCommand command{};
+    command.tag = apricus_ffi::DisplayCommandTag::DrawImage;
+    command.draw_image.rect = apricus_ffi::Rect{10.0F, 10.0F, 20.0F, 20.0F};
+    command.draw_image.pixel_width = 1;
+    command.draw_image.pixel_height = 1;
+    command.draw_image.pixels.push_back(220);
+    command.draw_image.pixels.push_back(30);
+    command.draw_image.pixels.push_back(40);
+    command.draw_image.pixels.push_back(255);
     return command;
 }
 
@@ -123,6 +138,19 @@ void test_fill_path_renders_triangle() {
     require_pixel(pixels, 50, 95, 255, 255, 255, 255, "below triangle");
 }
 
+void test_draw_image_scales_pixels() {
+    apricus_ffi::DisplayList display_list{};
+    display_list.commands.push_back(make_image_command());
+
+    const Renderer renderer(40, 40);
+    const PixelBuffer pixels = renderer.render(display_list);
+
+    require_pixel(pixels, 5, 5, 255, 255, 255, 255, "outside image");
+    require_pixel(pixels, 15, 15, 220, 30, 40, 255, "inside image");
+    require_pixel(pixels, 28, 28, 220, 30, 40, 255, "scaled image corner");
+    require_pixel(pixels, 31, 31, 255, 255, 255, 255, "outside scaled image");
+}
+
 void test_png_export_writes_rgba_png() {
     const std::string html =
         "<!doctype html><body style=\"margin: 0\"><div style=\"background-color: rgb(220, 40, "
@@ -155,6 +183,7 @@ int main() {
         test_render_html_document();
         test_fill_rect_and_inside_border();
         test_fill_path_renders_triangle();
+        test_draw_image_scales_pixels();
         test_png_export_writes_rgba_png();
         std::cout << "apricus_gfx_tests: all tests passed\n";
         return 0;
