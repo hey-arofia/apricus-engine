@@ -89,6 +89,14 @@ mod ffi {
             scroll_x: f32,
             scroll_y: f32,
         ) -> DisplayList;
+        fn render_document(
+            html: &str,
+            base_url: &str,
+            width: u32,
+            height: u32,
+            scroll_x: f32,
+            scroll_y: f32,
+        ) -> DisplayList;
         fn dump_dom(html: &str) -> String;
         fn new_viewport_state(width: u32, height: u32) -> Box<ViewportState>;
         fn on_resize(&mut self, width: u32, height: u32);
@@ -246,18 +254,26 @@ pub fn render_html(
     scroll_x: f32,
     scroll_y: f32,
 ) -> DisplayList {
+    render_document(html, "", width, height, scroll_x, scroll_y)
+}
+
+pub fn render_document(
+    html: &str,
+    base_url: &str,
+    width: u32,
+    height: u32,
+    scroll_x: f32,
+    scroll_y: f32,
+) -> DisplayList {
     if width == 0 || height == 0 {
         return DisplayList {
             commands: Vec::new(),
         };
     }
-    let document = apricus_html::parse_document(html, false);
     let viewport = ViewportSize {
         width: f64::from(width),
         height: f64::from(height),
     };
-    let fonts = apricus_layout::system_fonts();
-    let tree = apricus_layout::layout_document_with_fonts(&document, viewport, fonts);
     let scroll_x = if scroll_x.is_finite() {
         f64::from(scroll_x)
     } else {
@@ -268,7 +284,21 @@ pub fn render_html(
     } else {
         0.0
     };
-    let display_list = apricus_layout::paint_tree_with_scroll(&tree, fonts, scroll_x, scroll_y);
+    let loader: std::sync::Arc<dyn apricus_engine::ResourceLoader> =
+        std::sync::Arc::new(apricus_engine::FileLoader);
+    let options = apricus_engine::RenderOptions {
+        viewport,
+        base_url: if base_url.trim().is_empty() {
+            None
+        } else {
+            Some(base_url)
+        },
+        scroll_x,
+        scroll_y,
+        loader,
+        fonts: None,
+    };
+    let display_list = apricus_engine::render_page(html, &options);
     convert_display_list(display_list)
 }
 

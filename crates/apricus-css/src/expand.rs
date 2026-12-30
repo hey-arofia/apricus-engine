@@ -452,6 +452,158 @@ fn expand_quad_shorthand(
         .collect()
 }
 
+fn strip_vendor_prefix(name: &str) -> &str {
+    for prefix in ["-webkit-", "-moz-", "-ms-", "-o-", "-khtml-", "-epub-"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    name
+}
+
+fn parse_ident_sequence(tokens: &[Token]) -> Option<SpecValue> {
+    let components = split_components(tokens);
+    if components.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in components {
+        let token = single_token(trim_tokens(component))?;
+        let TokenKind::Ident(value) = &token.kind else {
+            return None;
+        };
+        parts.push(value.to_ascii_lowercase());
+    }
+    Some(SpecValue::StringValue(parts.join(" ")))
+}
+
+fn parse_raw_value(tokens: &[Token]) -> Option<SpecValue> {
+    let trimmed = trim_tokens(tokens);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(token) = single_token(trimmed) {
+        let valid = match &token.kind {
+            TokenKind::Ident(_) | TokenKind::Url(_) | TokenKind::String(_) => true,
+            TokenKind::Function(name) => matches!(
+                name.to_ascii_lowercase().as_str(),
+                "url" | "none" | "image-set" | "-webkit-image-set" | "linear-gradient"
+                    | "radial-gradient" | "repeating-linear-gradient" | "repeating-radial-gradient"
+                    | "calc" | "var"
+            ),
+            _ => false,
+        };
+        if valid {
+            return Some(SpecValue::StringValue(serialize_tokens(trimmed)));
+        }
+    }
+    let components = split_components(trimmed);
+    if components.is_empty() {
+        return None;
+    }
+    for component in components {
+        let Some(token) = single_token(trim_tokens(component)) else {
+            return None;
+        };
+        match &token.kind {
+            TokenKind::Ident(_)
+            | TokenKind::Url(_)
+            | TokenKind::String(_)
+            | TokenKind::Percentage(_)
+            | TokenKind::Dimension { .. } => {}
+            TokenKind::Function(name) => {
+                let lower = name.to_ascii_lowercase();
+                if !lower.ends_with("gradient") && lower != "url" && lower != "calc" {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(SpecValue::StringValue(serialize_tokens(trimmed)))
+}
+
+fn expand_border_radius(tokens: &[Token], viewport: ViewportSize) -> Vec<(String, SpecValue)> {
+    let horizontal: Vec<&[Token]> = split_components(tokens)
+        .into_iter()
+        .take_while(|component| {
+            !matches!(
+                single_token(trim_tokens(component)).map(|token| &token.kind),
+                Some(TokenKind::Delim('/'))
+            )
+        })
+        .collect();
+    if horizontal.is_empty() || horizontal.len() > 4 {
+        return Vec::new();
+    }
+    let mut values = Vec::new();
+    for component in horizontal {
+        let Some(value) = normal_distance(component, true, false, false, viewport) else {
+            return Vec::new();
+        };
+        values.push(value);
+    }
+    let Some(quad) = expand_quad(values) else {
+        return Vec::new();
+    };
+    [
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, name)| ((*name).to_owned(), quad[index].clone()))
+    .collect()
+}
+
+fn expand_list_style(tokens: &[Token]) -> Vec<(String, SpecValue)> {
+    let components = split_components(tokens);
+    if components.is_empty() {
+        return Vec::new();
+    }
+    let mut style_type = None;
+    for component in components {
+        let Some(token) = single_token(trim_tokens(component)) else {
+            continue;
+        };
+        match &token.kind {
+            TokenKind::Ident(value) => {
+                let lower = value.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "none" | "disc" | "circle" | "square" | "decimal" | "decimal-leading-zero"
+                        | "lower-roman" | "upper-roman" | "lower-alpha" | "upper-alpha"
+                        | "lower-greek" | "lower-latin" | "upper-latin" | "armenian"
+                        | "georgian" | "inside" | "outside"
+                ) {
+                    if lower != "inside" && lower != "outside" {
+                        style_type = Some(lower);
+                    }
+                } else {
+                    return Vec::new();
+                }
+            }
+            TokenKind::Url(_) | TokenKind::String(_) => {}
+            TokenKind::Function(name) if name.eq_ignore_ascii_case("url") => {}
+            _ => return Vec::new(),
+        }
+    }
+    match style_type {
+        Some(value) => vec![(
+            "list-style-type".to_owned(),
+            SpecValue::Keyword(value),
+        )],
+        None => vec![(
+            "list-style-type".to_owned(),
+            SpecValue::Keyword("disc".to_owned()),
+        )],
+    }
+}
+
 pub fn expand_declaration(
     declaration: &Declaration,
     quirks: bool,
@@ -466,7 +618,8 @@ pub fn expand_declaration(
             },
         )];
     }
-    let name = declaration.name.to_ascii_lowercase();
+    let raw_name = declaration.name.to_ascii_lowercase();
+    let name = strip_vendor_prefix(&raw_name).to_owned();
     let tokens = declaration.tokens.as_slice();
     if let Some(wide) = css_wide_keyword(tokens) {
         return longhands_for_property(&name)
@@ -644,6 +797,22 @@ pub fn expand_declaration(
         "content" => parse_content_property(tokens)
             .map(|value| vec![(name.clone(), value)])
             .unwrap_or_default(),
+        "text-decoration" | "text-decoration-line" | "font-variant" | "text-overflow" => {
+            parse_ident_sequence(tokens)
+                .map(|value| vec![(name.clone(), value)])
+                .unwrap_or_default()
+        }
+        "word-wrap" | "overflow-wrap" => parse_ident_sequence(tokens)
+            .map(|value| vec![("overflow-wrap".to_owned(), value)])
+            .unwrap_or_default(),
+        "background-image" | "background-repeat" | "background-size"
+        | "background-attachment" | "background-clip" | "background-origin" => {
+            parse_raw_value(tokens)
+                .map(|value| vec![(name.clone(), value)])
+                .unwrap_or_default()
+        }
+        "border-radius" => expand_border_radius(tokens, viewport),
+        "list-style" => expand_list_style(tokens),
         "opacity" => parse_opacity_property(tokens)
             .map(|value| vec![(name.clone(), value)])
             .unwrap_or_default(),

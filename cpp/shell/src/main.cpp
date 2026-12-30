@@ -1,6 +1,7 @@
 #include <charconv>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <optional>
@@ -244,8 +245,10 @@ int run_headless(const Options& options) {
         return 1;
     }
 
-    const apricus_ffi::DisplayList display_list = apricus_ffi::render_html(
+    const std::string base_url = std::filesystem::absolute(options.input_path).generic_string();
+    const apricus_ffi::DisplayList display_list = apricus_ffi::render_document(
         rust::Str(html.data(), html.size()),
+        rust::Str(base_url.data(), base_url.size()),
         options.width,
         options.height,
         0.0F,
@@ -310,6 +313,7 @@ int main(int argc, char** argv) {
             outcome.options.width,
             outcome.options.height,
             std::move(html),
+            std::filesystem::absolute(outcome.options.input_path).generic_string(),
         });
     } catch (const std::exception& error) {
         std::cerr << "apricus: " << error.what() << '\n';

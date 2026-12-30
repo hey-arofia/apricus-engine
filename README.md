@@ -63,6 +63,14 @@ The DOM, HTML parsing, CSS style computation, layout engine, and software render
   - Backgrounds, per-side borders, visibility handling, and scroll offsets in painting
   - Text painted from shaped glyph outlines using the same font faces selected during layout
   - Layout tree depth limit that prevents stack exhaustion on maliciously nested markup
+- Page engine and scripting (`apricus-engine`)
+  - Resource loading from files, memory, and `data:` URLs with URL resolution
+  - Linked, imported, inline, and `@supports`/`@media` stylesheet collection in document order
+  - JavaScript execution through an embedded ECMAScript engine (Boa) with Annex B legacy syntax support
+  - Inline and external scripts in document order, with runtime loop and recursion limits and per-script error isolation
+  - DOM bindings for element lookup, selectors, creation, attributes, tree changes, `innerHTML`, events, timers, and console output
+  - Inline style and `getComputedStyle` bindings
+  - Synchronous style and layout updates when scripts read layout values such as `offsetWidth`, `offsetHeight`, and `getBoundingClientRect`
 - Rust/C++ boundary
   - Static Rust library linked into the CMake target
   - C++ bindings generated with `cxx`
@@ -96,6 +104,7 @@ apricus-engine/
 │   ├── apricus-core/     Core display list and graphics types
 │   ├── apricus-css/      CSS parser, selectors, cascade, computed styles, UA defaults, WPT tests
 │   ├── apricus-dom/      Arena DOM, nodes, attributes, and traversal
+│   ├── apricus-engine/   Resource loading, stylesheet collection, page pipeline, and DOM scripting
 │   ├── apricus-ffi/      cxx bridge and viewport state
 │   ├── apricus-html/     HTML5 tokenizer and tree builder
 │   └── apricus-layout/   Layout tree construction, box model, block and inline layout, margin collapsing, quirks layout

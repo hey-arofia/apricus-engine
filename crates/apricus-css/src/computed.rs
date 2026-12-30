@@ -323,6 +323,11 @@ pub fn initial_values() -> BTreeMap<String, String> {
         ("object-position", "50% 50%"),
         ("perspective-origin", "50% 50%"),
         ("text-shadow", "none"),
+        ("text-decoration", "none"),
+        ("background-image", "none"),
+        ("text-overflow", "clip"),
+        ("overflow-wrap", "normal"),
+        ("font-variant", "normal"),
         ("transform-origin", "50% 50%"),
     ];
     for (name, value) in entries {

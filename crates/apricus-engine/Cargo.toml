@@ -1,0 +1,16 @@
+[package]
+name = "apricus-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+apricus-core = { path = "../apricus-core" }
+apricus-css = { path = "../apricus-css" }
+apricus-dom = { path = "../apricus-dom" }
+apricus-html = { path = "../apricus-html" }
+apricus-layout = { path = "../apricus-layout" }
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
+url = "2"
