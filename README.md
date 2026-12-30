@@ -1,4 +1,4 @@
-# Apricus Engine v1.0.0
+# Apricus Engine v0.5.0
 
 Apricus Engine is an embeddable browser engine written in Rust and C++20. It combines a cache-friendly arena DOM, a WHATWG HTML5 tokenizer and tree builder, a CSS parser with selector matching, cascade, and computed styles, a layout engine with formatting trees and box model geometry, an embedded JavaScript engine with DOM bindings, a Cairo-based software renderer, and a small SDL2 preview shell behind a `cxx` FFI boundary.
 
@@ -6,9 +6,11 @@ The DOM, HTML parsing, CSS style computation, layout engine, scripting, and soft
 
 ## Status and Limits
 
-This release is usable as a small embeddable engine. A browser can load a document, run its scripts, render it, send clicks, resize the viewport, scroll, and evaluate scripts through the `Page` API and the C++ FFI (`new_page`, `page_render`, `page_click`, `page_eval`, and related methods).
+This is a development release. It is not ready for production browsers and must not be labelled 1.0.0 yet. A browser can load a document, run its scripts, render it, send clicks, resize the viewport, scroll, and evaluate scripts through the `Page` API and the C++ FFI (`new_page`, `page_render`, `page_click`, `page_eval`, and related methods).
 
 It does not match Chromium or Gecko. Network access is supplied by the host through the `ResourceLoader` trait; the shell and FFI use a local file loader. The DOM and Web APIs cover common element, style, event, and timer operations, not the full browser API. Layout supports block, inline, basic flexbox, replaced elements, forms, lists, relative positioning, and basic absolute and fixed positioning. It does not fully implement tables as multi-column grids, floats, grid layout, animations, or web fonts. Some modern sites will render differently or fail scripts that use unimplemented APIs.
+
+Before a 1.0.0 release, the engine still needs full table, float, grid, and flexbox layout; a much wider DOM and Web API surface (including `fetch`, storage, forms, keyboard and input events, canvas, and iframes); network loading with TLS; an incremental event loop and rendering path; security and origin handling; and compatibility testing against real websites.
 
 ## Current Capabilities
 
