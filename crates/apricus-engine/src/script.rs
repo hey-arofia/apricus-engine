@@ -1,4 +1,7 @@
-use crate::{fetch_text, fetch_text_with_body, resolve_url, NavigationRequest, ResourceLoader};
+use crate::{
+    fetch_text_from, fetch_text_request, resolve_url, NavigationRequest, ResourceLoader,
+    ResourceRequest,
+};
 use apricus_css::parser::parse_inline_style;
 use apricus_css::selector::SelectorList;
 use apricus_css::style::ComputedStyleMap;
@@ -14,6 +17,7 @@ use boa_engine::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -29,6 +33,41 @@ pub struct ScriptOutcome {
     pub errors: Vec<String>,
 }
 
+#[derive(Default, Clone)]
+pub struct StorageState {
+    areas: Rc<RefCell<HashMap<String, (StorageArea, StorageArea)>>>,
+}
+
+type StorageArea = Rc<RefCell<HashMap<String, String>>>;
+
+impl StorageState {
+    fn for_url(&self, url: Option<&str>) -> (StorageArea, StorageArea) {
+        let origin = url
+            .and_then(|value| url::Url::parse(value).ok())
+            .map(|url| match url.scheme() {
+                "http" | "https" => url.origin().ascii_serialization(),
+                "file" => "file://".to_owned(),
+                _ => url.origin().ascii_serialization(),
+            })
+            .filter(|origin| !origin.is_empty())
+            .or_else(|| {
+                url.filter(|value| !value.trim().is_empty())
+                    .map(|value| format!("path:{}", Path::new(value).parent().unwrap_or(Path::new(value)).display()))
+            })
+            .unwrap_or_else(|| "about:blank".to_owned());
+        let mut areas = self.areas.borrow_mut();
+        areas
+            .entry(origin)
+            .or_insert_with(|| {
+                (
+                    Rc::new(RefCell::new(HashMap::new())),
+                    Rc::new(RefCell::new(HashMap::new())),
+                )
+            })
+            .clone()
+    }
+}
+
 struct LayoutSnapshot {
     styles: ComputedStyleMap,
     tree: LayoutTree,
@@ -41,6 +80,7 @@ struct Host {
     loader: Arc<dyn ResourceLoader>,
     viewport: Rc<Cell<ViewportSize>>,
     layout: Rc<RefCell<Option<Rc<LayoutSnapshot>>>>,
+    paint_revision: Rc<Cell<u64>>,
     elements: Rc<RefCell<HashMap<u32, JsObject>>>,
     listeners: Rc<RefCell<HashMap<(u32, String), Vec<JsObject>>>>,
     timers: Rc<RefCell<Vec<JsObject>>>,
@@ -49,9 +89,8 @@ struct Host {
     cookie: Rc<RefCell<String>>,
     local_storage: Rc<RefCell<HashMap<String, String>>>,
     session_storage: Rc<RefCell<HashMap<String, String>>>,
+    control_values: Rc<RefCell<HashMap<u32, String>>>,
     navigation: Rc<RefCell<Option<NavigationRequest>>>,
-    stop_propagation: Rc<Cell<bool>>,
-    event_prevented: Rc<Cell<bool>>,
 }
 
 impl Host {
@@ -61,6 +100,8 @@ impl Host {
 
     fn invalidate(&self) {
         self.layout.borrow_mut().take();
+        self.paint_revision
+            .set(self.paint_revision.get().wrapping_add(1));
     }
 }
 
@@ -89,8 +130,9 @@ fn compute_layout_snapshot(host: &Host) -> LayoutSnapshot {
         &resolver.media,
     );
     let loader = Arc::clone(&host.loader);
+    let base_url = host.base_url.clone();
     resolver.stylesheet_loader = Some(Box::new(move |url: &str| {
-        crate::fetch_text(loader.as_ref(), url)
+        fetch_text_from(loader.as_ref(), url, base_url.as_deref())
     }));
     let styles = resolver.resolve(&document);
     let images = crate::load_images(
@@ -144,25 +186,42 @@ impl ScriptRuntime {
         loader: Arc<dyn ResourceLoader>,
         viewport: ViewportSize,
     ) -> Self {
+        Self::new_with_storage(
+            document,
+            base_url,
+            loader,
+            viewport,
+            &StorageState::default(),
+        )
+    }
+
+    pub fn new_with_storage(
+        document: Document,
+        base_url: Option<&str>,
+        loader: Arc<dyn ResourceLoader>,
+        viewport: ViewportSize,
+        storage: &StorageState,
+    ) -> Self {
         let scripts = collect_scripts(&document, base_url, loader.as_ref());
         let shared_document = Rc::new(RefCell::new(document));
+        let (local_storage, session_storage) = storage.for_url(base_url);
         let host = Host {
             document: Rc::clone(&shared_document),
             base_url: base_url.map(str::to_owned),
             loader,
             viewport: Rc::new(Cell::new(viewport)),
             layout: Rc::new(RefCell::new(None)),
+            paint_revision: Rc::new(Cell::new(0)),
             elements: Rc::new(RefCell::new(HashMap::new())),
             listeners: Rc::new(RefCell::new(HashMap::new())),
             timers: Rc::new(RefCell::new(Vec::new())),
             onload: Rc::new(RefCell::new(Vec::new())),
             console: Rc::new(RefCell::new(Vec::new())),
             cookie: Rc::new(RefCell::new(String::new())),
-            local_storage: Rc::new(RefCell::new(HashMap::new())),
-            session_storage: Rc::new(RefCell::new(HashMap::new())),
+            local_storage,
+            session_storage,
+            control_values: Rc::new(RefCell::new(HashMap::new())),
             navigation: Rc::new(RefCell::new(None)),
-            stop_propagation: Rc::new(Cell::new(false)),
-            event_prevented: Rc::new(Cell::new(false)),
         };
 
         let mut context = Context::default();
@@ -197,7 +256,7 @@ impl ScriptRuntime {
                 errors.push(format_js_error(&error));
             }
         }
-        run_load_events(context, host, errors);
+        run_load_events(context, errors);
         run_timers(context, host, errors);
         drain_jobs(context, errors);
     }
@@ -228,6 +287,10 @@ impl ScriptRuntime {
     pub fn set_viewport(&mut self, viewport: ViewportSize) {
         self.host.viewport.set(viewport);
         self.host.invalidate();
+    }
+
+    pub fn paint_revision(&self) -> u64 {
+        self.host.paint_revision.get()
     }
 
     pub fn with_document<R>(&self, f: impl FnOnce(&Document) -> R) -> R {
@@ -311,7 +374,6 @@ impl ScriptRuntime {
     pub fn eval_script(&mut self, code: &str) -> String {
         let ScriptRuntime {
             context,
-            host,
             errors,
             ..
         } = self;
@@ -326,7 +388,6 @@ impl ScriptRuntime {
                 format!("Uncaught {message}")
             }
         };
-        run_timers(context, host, errors);
         drain_jobs(context, errors);
         result
     }
@@ -399,7 +460,7 @@ fn collect_scripts(
                 continue;
             }
             let url = resolve_url(base_url, src);
-            if let Some(code) = fetch_text(loader, &url) {
+            if let Some(code) = fetch_text_from(loader, &url, base_url) {
                 if code.len() <= MAX_SCRIPT_BYTES {
                     scripts.push(ScriptSource { code });
                 }
@@ -646,28 +707,44 @@ fn build_document_object(context: &mut Context) -> JsResult<JsObject> {
 
 const BROWSER_PRELUDE: &str = r#"
 (function () {
-  function responseFor(url, text, ok) {
+  function supportedMethod(method) {
+    return ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].indexOf(method) !== -1;
+  }
+  function headersFor(input) {
+    var headers = [];
+    if (input && typeof input === 'object') {
+      Object.keys(input).forEach(function (name) { headers.push([name, String(input[name])]); });
+    }
+    return headers;
+  }
+  function responseFor(response) {
     return {
-      ok: ok,
-      status: ok ? 200 : 0,
-      statusText: ok ? 'OK' : '',
-      url: url,
-      headers: { get: function () { return null; } },
-      text: function () { return Promise.resolve(ok ? text : ''); },
+      ok: response.ok,
+      status: response.status,
+      statusText: response.statusText,
+      url: response.url,
+      headers: { get: function (name) { return response.headers[String(name).toLowerCase()] || null; } },
+      text: function () { return Promise.resolve(response.text); },
       json: function () {
         return new Promise(function (resolve, reject) {
-          if (!ok) { reject(new Error('Failed to fetch')); return; }
-          try { resolve(JSON.parse(text)); } catch (error) { reject(error); }
+          try { resolve(JSON.parse(response.text)); } catch (error) { reject(error); }
         });
       }
     };
   }
-  window.fetch = function (input) {
+  window.fetch = function (input, init) {
     var raw = (input && typeof input === 'object' && input.url) ? input.url : input;
     var url = __apricusResolve(String(raw));
-    return new Promise(function (resolve) {
-      var text = __apricusFetch(url);
-      resolve(responseFor(url, text, text !== null && text !== undefined));
+    var options = init || {};
+    var method = String(options.method || 'GET').toUpperCase();
+    if (!supportedMethod(method)) {
+      return Promise.reject(new TypeError('Unsupported request method'));
+    }
+    var body = options.body === undefined || options.body === null ? null : String(options.body);
+    return new Promise(function (resolve, reject) {
+      var response = __apricusFetch(url, method, body, headersFor(options.headers));
+      if (response === null) { reject(new Error('Failed to fetch')); return; }
+      resolve(responseFor(response));
     });
   };
   window.XMLHttpRequest = function () {
@@ -678,21 +755,30 @@ const BROWSER_PRELUDE: &str = r#"
     this.responseText = '';
     this.response = '';
     this._url = '';
-    this.open = function (method, url) { xhr._url = __apricusResolve(String(url)); xhr.readyState = 1; };
-    this.setRequestHeader = function () {};
+    this._method = 'GET';
+    this._headers = {};
+    this.open = function (method, url) {
+      xhr._method = String(method).toUpperCase();
+      if (!supportedMethod(xhr._method)) { throw new TypeError('Unsupported request method'); }
+      xhr._url = __apricusResolve(String(url));
+      xhr.readyState = 1;
+    };
+    this.setRequestHeader = function (name, value) { xhr._headers[String(name)] = String(value); };
     this.getResponseHeader = function () { return null; };
     this.abort = function () {};
-    this.send = function () {
-      var text = __apricusFetch(xhr._url);
-      var ok = text !== null && text !== undefined;
-      xhr.status = ok ? 200 : 0;
-      xhr.statusText = ok ? 'OK' : '';
-      xhr.responseText = ok ? text : '';
+    this.send = function (body) {
+      var response = __apricusFetch(xhr._url, xhr._method,
+        body === undefined || body === null ? null : String(body), headersFor(xhr._headers));
+      var ok = response !== null;
+      xhr.status = ok ? response.status : 0;
+      xhr.statusText = ok ? response.statusText : '';
+      xhr.responseText = ok ? response.text : '';
       xhr.response = xhr.responseText;
       xhr.readyState = 4;
       if (typeof xhr.onreadystatechange === 'function') { xhr.onreadystatechange(); }
-      if (typeof xhr.onload === 'function') { xhr.onload(); }
-      if (!ok && typeof xhr.onerror === 'function') { xhr.onerror(); }
+      if (ok) {
+        if (typeof xhr.onload === 'function') { xhr.onload(); }
+      } else if (typeof xhr.onerror === 'function') { xhr.onerror(); }
     };
   };
   window.navigator = {
@@ -717,11 +803,102 @@ fn internal_fetch(
     let Some(url) = arg_string(args, 0, context) else {
         return Ok(JsValue::null());
     };
-    let resolved = resolve_url(host.base_url.as_deref(), &url);
-    match fetch_text_with_body(host.loader.as_ref(), &resolved, None) {
-        Some(text) => Ok(JsValue::from(JsString::from(text))),
-        None => Ok(JsValue::null()),
+    let method = arg_string(args, 1, context)
+        .unwrap_or_else(|| "GET".to_owned())
+        .to_ascii_uppercase();
+    if !matches!(
+        method.as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+    ) {
+        return Ok(JsValue::null());
     }
+    let body = args
+        .get(2)
+        .filter(|value| !value.is_null_or_undefined())
+        .and_then(|value| value.to_string(context).ok())
+        .map(|value| value.to_std_string_escaped());
+    let mut headers = HashMap::new();
+    if let Some(array) = args.get(3).and_then(JsValue::as_object) {
+        if let Ok(length) = array.get(js_string!("length"), context) {
+            let length = length.to_length(context).unwrap_or(0);
+            for index in 0..length.min(256) {
+                let Some(pair) = array
+                    .get(index, context)
+                    .ok()
+                    .and_then(|value| value.as_object())
+                else {
+                    continue;
+                };
+                let name = pair
+                    .get(0, context)
+                    .ok()
+                    .and_then(|value| value.to_string(context).ok())
+                    .map(|value| value.to_std_string_escaped());
+                let value = pair
+                    .get(1, context)
+                    .ok()
+                    .and_then(|value| value.to_string(context).ok())
+                    .map(|value| value.to_std_string_escaped());
+                if let (Some(name), Some(value)) = (name, value) {
+                    headers.insert(name.to_ascii_lowercase(), value);
+                }
+            }
+        }
+    }
+    let request = ResourceRequest {
+        method,
+        url,
+        body,
+        headers: headers.clone(),
+        source_url: host.base_url.clone(),
+    };
+    let Some(response) = fetch_text_request(host.loader.as_ref(), &request) else {
+        return Ok(JsValue::null());
+    };
+    let text = String::from_utf8_lossy(&response.body);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
+    let mut response_headers = ObjectInitializer::new(context);
+    for (name, value) in response.headers {
+        response_headers.property(
+            js_string!(name.as_str()),
+            JsString::from(value),
+            JsAttribute::all(),
+        );
+    }
+    let response_headers = response_headers.build();
+    let response_object = ObjectInitializer::new(context)
+        .property(
+            js_string!("status"),
+            JsValue::from(response.status),
+            JsAttribute::all(),
+        )
+        .property(
+            js_string!("statusText"),
+            JsString::from(response.status_text),
+            JsAttribute::all(),
+        )
+        .property(
+            js_string!("url"),
+            JsString::from(response.final_url),
+            JsAttribute::all(),
+        )
+        .property(
+            js_string!("ok"),
+            JsValue::from((200..300).contains(&response.status)),
+            JsAttribute::all(),
+        )
+        .property(
+            js_string!("text"),
+            JsString::from(text),
+            JsAttribute::all(),
+        )
+        .property(
+            js_string!("headers"),
+            response_headers,
+            JsAttribute::all(),
+        )
+        .build();
+    Ok(response_object.into())
 }
 
 fn internal_resolve(
@@ -1014,7 +1191,7 @@ fn build_node_object(node: NodeId, context: &mut Context) -> JsResult<JsObject> 
         context,
     )?;
     define_accessor(&object, "outerHTML", outer_html_get, None, context)?;
-    define_accessor(&object, "value", value_get, Some(value_set), context)?;
+    define_accessor(&object, "value", control_value_get, Some(control_value_set), context)?;
     define_accessor(&object, "checked", checked_get, Some(checked_set), context)?;
     define_accessor(&object, "disabled", disabled_get, Some(disabled_set), context)?;
     define_accessor(&object, "href", attribute_get_href, Some(href_set), context)?;
@@ -1490,15 +1667,9 @@ fn dispatch_event_with_key(
     let Some(host) = Host::from_context(context) else {
         return Ok(false);
     };
-    host.stop_propagation.set(false);
-    host.event_prevented.set(false);
     let path = event_path(key, &host);
     let event_type_lower = event_type.to_ascii_lowercase();
-    let target: JsValue = if key == WINDOW_LISTENER_KEY {
-        context.global_object().into()
-    } else {
-        wrap_node(NodeId(key), context)
-    };
+    let target = event_target(key, &host, context);
     let mut builder = ObjectInitializer::new(context);
     builder
         .property(
@@ -1509,6 +1680,7 @@ fn dispatch_event_with_key(
         .property(js_string!("target"), target.clone(), JsAttribute::all())
         .property(js_string!("currentTarget"), target.clone(), JsAttribute::all())
         .property(js_string!("bubbles"), JsValue::from(true), JsAttribute::all())
+        .property(js_string!("cancelable"), JsValue::from(true), JsAttribute::all())
         .function(
             NativeFunction::from_fn_ptr(event_prevent_default),
             js_string!("preventDefault"),
@@ -1537,14 +1709,10 @@ fn dispatch_event_with_key(
     let event_value: JsValue = event.into();
     let inline_name = format!("on{event_type_lower}");
     for node_key in path {
-        if host.stop_propagation.get() {
+        if event_flag(&event_value, "__apricusStopPropagation", context) {
             break;
         }
-        let current: JsValue = if node_key == WINDOW_LISTENER_KEY {
-            context.global_object().into()
-        } else {
-            wrap_node(NodeId(node_key), context)
-        };
+        let current = event_target(node_key, &host, context);
         if let Some(object) = event_value.as_object() {
             let _ = object.set(js_string!("currentTarget"), current.clone(), false, context);
         }
@@ -1556,63 +1724,114 @@ fn dispatch_event_with_key(
             .unwrap_or_default();
         for listener in listeners {
             let _ = listener.call(&current, &[event_value.clone()], context);
-            if host.stop_propagation.get() {
-                break;
-            }
-        }
-        if host.stop_propagation.get() {
-            break;
         }
         let property_handler = current
             .as_object()
             .and_then(|object| object.get(js_string!(inline_name.as_str()), context).ok())
             .and_then(|value| value.as_object());
         if let Some(handler) = property_handler {
-            let _ = handler.call(&current, &[event_value.clone()], context);
+            call_event_handler(&handler, &current, &event_value, context);
         } else if node_key != WINDOW_LISTENER_KEY {
             if let Some(code) = attr_of(node_key, &inline_name, &host) {
                 let source = format!("(function(event){{{code}\n}})");
                 if let Ok(value) = context.eval(Source::from_bytes(&source)) {
                     if let Some(handler) = value.as_object() {
-                        let _ = handler.call(&current, &[event_value.clone()], context);
+                        call_event_handler(&handler, &current, &event_value, context);
                     }
                 }
             }
         }
     }
-    Ok(host.event_prevented.get())
+    Ok(event_flag(
+        &event_value,
+        "__apricusDefaultPrevented",
+        context,
+    ))
+}
+
+fn event_target(key: u32, host: &Host, context: &mut Context) -> JsValue {
+    if key == WINDOW_LISTENER_KEY {
+        return context.global_object().into();
+    }
+    if host.document.borrow().root().raw() == key {
+        return context
+            .global_object()
+            .get(js_string!("document"), context)
+            .unwrap_or_else(|_| JsValue::undefined());
+    }
+    wrap_node(NodeId(key), context)
+}
+
+fn event_flag(event: &JsValue, name: &str, context: &mut Context) -> bool {
+    event
+        .as_object()
+        .and_then(|object| object.get(js_string!(name), context).ok())
+        .is_some_and(|value| value.to_boolean())
+}
+
+fn call_event_handler(
+    handler: &JsObject,
+    current: &JsValue,
+    event: &JsValue,
+    context: &mut Context,
+) {
+    if handler
+        .call(current, &[event.clone()], context)
+        .is_ok_and(|value| value == JsValue::from(false))
+    {
+        if let Some(object) = event.as_object() {
+            let _ = object.set(
+                js_string!("__apricusDefaultPrevented"),
+                JsValue::from(true),
+                false,
+                context,
+            );
+        }
+    }
 }
 
 fn event_prevent_default(
-    _this: &JsValue,
+    this: &JsValue,
     _args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    if let Some(host) = Host::from_context(context) {
-        host.event_prevented.set(true);
+    if let Some(event) = this.as_object() {
+        event.set(
+            js_string!("__apricusDefaultPrevented"),
+            JsValue::from(true),
+            false,
+            context,
+        )?;
     }
     Ok(JsValue::undefined())
 }
 
 fn event_stop_propagation(
-    _this: &JsValue,
+    this: &JsValue,
     _args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    if let Some(host) = Host::from_context(context) {
-        host.stop_propagation.set(true);
+    if let Some(event) = this.as_object() {
+        event.set(
+            js_string!("__apricusStopPropagation"),
+            JsValue::from(true),
+            false,
+            context,
+        )?;
     }
     Ok(JsValue::undefined())
 }
 
 fn event_default_prevented_get(
-    _this: &JsValue,
+    this: &JsValue,
     _args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    Ok(JsValue::from(
-        Host::from_context(context).is_some_and(|host| host.event_prevented.get()),
-    ))
+    Ok(JsValue::from(event_flag(
+        this,
+        "__apricusDefaultPrevented",
+        context,
+    )))
 }
 
 fn find_ancestor(document: &Document, node: NodeId, tag: &str) -> Option<NodeId> {
@@ -1656,7 +1875,7 @@ fn form_encode_pair(pairs: &mut String, name: &str, value: &str) {
     if !pairs.is_empty() {
         pairs.push('&');
     }
-    for byte in name.bytes().chain(std::iter::once(b'=')).chain(value.bytes()) {
+    for byte in name.bytes() {
         match byte {
             b'A'..=b'Z'
             | b'a'..=b'z'
@@ -1664,8 +1883,21 @@ fn form_encode_pair(pairs: &mut String, name: &str, value: &str) {
             | b'-'
             | b'_'
             | b'.'
-            | b'*'
-            | b'=' => pairs.push(byte as char),
+            | b'*' => pairs.push(byte as char),
+            b' ' => pairs.push('+'),
+            _ => pairs.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    pairs.push('=');
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'*' => pairs.push(byte as char),
             b' ' => pairs.push('+'),
             _ => pairs.push_str(&format!("%{:02X}", byte)),
         }
@@ -1677,6 +1909,7 @@ fn build_form_submission(
     form: NodeId,
     submitter: Option<u32>,
     base_url: Option<&str>,
+    control_values: &HashMap<u32, String>,
 ) -> Option<NavigationRequest> {
     let method = document
         .attribute(form, "method")
@@ -1714,32 +1947,36 @@ fn build_form_submission(
             .trim()
             .to_ascii_lowercase();
         let value = match tag.as_str() {
-            "input" => match kind.as_str() {
-                "submit" | "image" | "button" | "reset" => {
+                "input" => match kind.as_str() {
+                    "submit" | "image" | "button" | "reset" => {
+                        if submitter != Some(id.raw()) {
+                            continue;
+                        }
+                        document.attribute(id, "value").unwrap_or("").to_owned()
+                    }
+                    "checkbox" | "radio" => {
+                        if document.attribute(id, "checked").is_none() {
+                            continue;
+                        }
+                        document.attribute(id, "value").unwrap_or("on").to_owned()
+                    }
+                    "file" => continue,
+                    _ => document.attribute(id, "value").unwrap_or("").to_owned(),
+                },
+                "textarea" => text_content_of(id, document),
+                "select" => select_value(document, id),
+                "button" => {
                     if submitter != Some(id.raw()) {
                         continue;
                     }
                     document.attribute(id, "value").unwrap_or("").to_owned()
                 }
-                "checkbox" | "radio" => {
-                    if document.attribute(id, "checked").is_none() {
-                        continue;
-                    }
-                    document.attribute(id, "value").unwrap_or("on").to_owned()
-                }
-                "file" => continue,
-                _ => document.attribute(id, "value").unwrap_or("").to_owned(),
-            },
-            "textarea" => text_content_of(id, document),
-            "select" => select_value(document, id),
-            "button" => {
-                if submitter != Some(id.raw()) {
-                    continue;
-                }
-                document.attribute(id, "value").unwrap_or("").to_owned()
-            }
-            _ => continue,
-        };
+                _ => continue,
+            };
+        let value = control_values
+            .get(&id.raw())
+            .cloned()
+            .unwrap_or(value);
         form_encode_pair(&mut pairs, &name, &value);
     }
     if method == "post" {
@@ -1748,23 +1985,26 @@ fn build_form_submission(
             body: Some(pairs),
         });
     }
-    let mut url = action;
-    if let Some(index) = url.find('#') {
-        url.truncate(index);
+    let (url, fragment) = action
+        .split_once('#')
+        .map_or((action.as_str(), ""), |(url, fragment)| (url, fragment));
+    let mut url = url.to_owned();
+    if let Some(query) = url.find('?') {
+        url.truncate(query);
     }
     if !pairs.is_empty() {
-        if url.contains('?') {
-            url.push('&');
-        } else {
-            url.push('?');
-        }
+        url.push('?');
         url.push_str(&pairs);
+    }
+    if !fragment.is_empty() {
+        url.push('#');
+        url.push_str(fragment);
     }
     Some(NavigationRequest { url, body: None })
 }
 
-fn run_default_action(raw: u32, host: &Host, _context: &mut Context) {
-    let request = {
+fn run_default_action(raw: u32, host: &Host, context: &mut Context) {
+    let action = {
         let document = host.document.borrow();
         let node = NodeId(raw);
         if !document.contains(node) {
@@ -1784,10 +2024,13 @@ fn run_default_action(raw: u32, host: &Host, _context: &mut Context) {
                                     && !href.starts_with('#')
                                     && !href.to_ascii_lowercase().starts_with("javascript:")
                                 {
-                                    result = Some(NavigationRequest {
-                                        url: resolve_url(host.base_url.as_deref(), href),
-                                        body: None,
-                                    });
+                                    result = Some((
+                                        Some(NavigationRequest {
+                                            url: resolve_url(host.base_url.as_deref(), href),
+                                            body: None,
+                                        }),
+                                        None,
+                                    ));
                                     break;
                                 }
                             }
@@ -1802,13 +2045,10 @@ fn run_default_action(raw: u32, host: &Host, _context: &mut Context) {
                                 && (kind.is_empty() || kind == "submit"))
                                 || (name == "input" && (kind == "submit" || kind == "image"));
                             if is_submit {
-                                if let Some(form) = find_ancestor(&document, id, "form") {
-                                    result = build_form_submission(
-                                        &document,
-                                        form,
-                                        Some(id.raw()),
-                                        host.base_url.as_deref(),
-                                    );
+                                if document.attribute(id, "disabled").is_none() {
+                                    if let Some(form) = find_ancestor(&document, id, "form") {
+                                        result = Some((None, Some((form, id))));
+                                    }
                                     break;
                                 }
                             }
@@ -1821,8 +2061,25 @@ fn run_default_action(raw: u32, host: &Host, _context: &mut Context) {
         }
         result
     };
-    if let Some(request) = request {
+    if let Some((Some(request), _)) = action {
         *host.navigation.borrow_mut() = Some(request);
+    } else if let Some((_, Some((form, submitter)))) = action {
+        if dispatch_event_for(form.raw(), "submit", context).unwrap_or(true) {
+            return;
+        }
+        let request = {
+            let document = host.document.borrow();
+            build_form_submission(
+                &document,
+                form,
+                Some(submitter.raw()),
+                host.base_url.as_deref(),
+                &host.control_values.borrow(),
+            )
+        };
+        if let Some(request) = request {
+            *host.navigation.borrow_mut() = Some(request);
+        }
     }
 }
 
@@ -1840,7 +2097,7 @@ fn dispatch_event(
         .map(|text| text.to_std_string_escaped())
         .or_else(|| arg_string(args, 0, context))
         .unwrap_or_else(|| "event".to_owned());
-    Ok(JsValue::from(dispatch_event_for(key, &event_type, context)?))
+    Ok(JsValue::from(!dispatch_event_for(key, &event_type, context)?))
 }
 
 fn element_click(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -1862,17 +2119,10 @@ fn element_focus(this: &JsValue, _args: &[JsValue], context: &mut Context) -> Js
     Ok(JsValue::undefined())
 }
 
-fn run_load_events(context: &mut Context, host: &Host, errors: &mut Vec<String>) {
+fn run_load_events(context: &mut Context, errors: &mut Vec<String>) {
     let events = ["domcontentloaded", "load"];
     for event in events {
         if let Err(error) = dispatch_event_for(WINDOW_LISTENER_KEY, event, context) {
-            errors.push(format_js_error(&error));
-        }
-    }
-    let onload = host.onload.borrow().clone();
-    let window = context.global_object().into();
-    for callback in onload {
-        if let Err(error) = callback.call(&window, &[], context) {
             errors.push(format_js_error(&error));
         }
     }
@@ -1918,6 +2168,7 @@ fn window_onload_set(
     let callback = args.first().and_then(|value| value.as_object());
     if let Some(host) = Host::from_context(context) {
         let mut onload = host.onload.borrow_mut();
+        onload.clear();
         if let Some(callback) = callback {
             onload.push(callback);
         } else {
@@ -2420,8 +2671,50 @@ attribute_accessors!(
     (attribute_get_placeholder, placeholder_set, "placeholder"),
     (id_get, id_set, "id"),
     (class_name_get, class_name_set, "class"),
-    (value_get, value_set, "value"),
 );
+
+fn control_value_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    if let Some(value) = host.control_values.borrow().get(&raw) {
+        return Ok(JsValue::from(JsString::from(value.as_str())));
+    }
+    let document = host.document.borrow();
+    let tag = document
+        .local_name(NodeId(raw))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let value = match tag.as_str() {
+        "textarea" => text_content_of(NodeId(raw), &document),
+        "select" => select_value(&document, NodeId(raw)),
+        _ => document.attribute(NodeId(raw), "value").unwrap_or("").to_owned(),
+    };
+    Ok(JsValue::from(JsString::from(value)))
+}
+
+fn control_value_set(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let value = arg_string(args, 0, context).unwrap_or_default();
+    if let Some(host) = Host::from_context(context) {
+        host.control_values.borrow_mut().insert(raw, value);
+        host.invalidate();
+    }
+    Ok(JsValue::undefined())
+}
 
 fn bool_attribute_get(
     this: &JsValue,
@@ -3044,7 +3337,7 @@ fn class_list_toggle(
     let mut tokens = class_tokens(raw, context);
     let present = tokens.contains(&token);
     let add = match args.get(1) {
-        Some(value) if !value.is_null_or_undefined() => value.to_boolean(),
+        Some(value) => value.to_boolean(),
         _ => !present,
     };
     if add && !present {
@@ -3109,6 +3402,9 @@ fn class_list_replace(
     let Some(position) = tokens.iter().position(|token| token == &old) else {
         return Ok(JsValue::from(false));
     };
+    if old == new {
+        return Ok(JsValue::from(true));
+    }
     if tokens.contains(&new) {
         tokens.remove(position);
     } else {

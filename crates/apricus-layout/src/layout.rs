@@ -735,10 +735,25 @@ fn layout_table_row_children(
         edges_horizontal: f64,
         edges_vertical: f64,
         border_box: bool,
+        height_border_box: bool,
     }
-    let plans: Vec<CellPlan> = children
+    let in_flow: Vec<usize> = children
         .iter()
-        .map(|child| {
+        .enumerate()
+        .filter_map(|(index, child)| {
+            let position = child
+                .box_node()
+                .style
+                .position
+                .trim()
+                .to_ascii_lowercase();
+            (!matches!(position.as_str(), "absolute" | "fixed")).then_some(index)
+        })
+        .collect();
+    let plans: Vec<CellPlan> = in_flow
+        .iter()
+        .map(|&index| {
+            let child = &children[index];
             let node = child.box_node();
             let borders = used_borders(&node.style);
             let paddings = used_paddings(&node.style, content_width);
@@ -748,6 +763,9 @@ fn layout_table_row_children(
                 BoxSizing::parse(&node.style.get_property("box-sizing")),
                 BoxSizing::BorderBox
             );
+            let height_border_box = flags.quirks
+                && node.display == Display::TableCell
+                || border_box;
             let declared = resolve_length(
                 parse_length_value(&node.style.get_property("width")),
                 Some(content_width),
@@ -778,6 +796,7 @@ fn layout_table_row_children(
                 edges_horizontal,
                 edges_vertical,
                 border_box,
+                height_border_box,
             }
         })
         .collect();
@@ -785,21 +804,47 @@ fn layout_table_row_children(
         .iter()
         .filter_map(|plan| plan.declared.map(|width| width + plan.margins))
         .sum();
-    let auto_count = plans.iter().filter(|plan| plan.declared.is_none()).count();
-    let remaining = (content_width - fixed).max(0.0);
-    let share = if auto_count > 0 {
-        remaining / auto_count as f64
-    } else {
-        0.0
-    };
-    let widths: Vec<f64> = plans
+
+    let auto_available = (content_width - fixed).max(0.0);
+    let preferred_total: f64 = plans
         .iter()
-        .map(|plan| match plan.declared {
-            Some(width) => width,
-            None => share.max(plan.preferred.min(content_width)),
-        })
+        .filter(|plan| plan.declared.is_none())
+        .map(|plan| plan.preferred + plan.margins)
+        .sum();
+    let mut widths: Vec<f64> = plans
+        .iter()
+        .map(|plan| plan.declared.map_or(0.0, |width| width + plan.margins))
         .collect();
-    for (child, (plan, width)) in children.iter_mut().zip(plans.iter().zip(widths.iter())) {
+    let mut auto_indices: Vec<usize> = plans
+        .iter()
+        .enumerate()
+        .filter_map(|(index, plan)| plan.declared.is_none().then_some(index))
+        .collect();
+    if preferred_total > auto_available {
+        for &index in &auto_indices {
+            widths[index] = plans[index].preferred + plans[index].margins;
+        }
+    } else {
+        let mut available = auto_available;
+        while !auto_indices.is_empty() {
+            let share = available / auto_indices.len() as f64;
+            let oversized = auto_indices
+                .iter()
+                .copied()
+                .find(|&index| plans[index].preferred + plans[index].margins > share);
+            let Some(index) = oversized else {
+                for index in auto_indices {
+                    widths[index] = share;
+                }
+                break;
+            };
+            widths[index] = plans[index].preferred + plans[index].margins;
+            available -= widths[index];
+            auto_indices.retain(|candidate| *candidate != index);
+        }
+    }
+    for (index, (plan, width)) in plans.iter().zip(widths.iter()).enumerate() {
+        let child = &mut children[in_flow[index]];
         let border_box_width = (width - plan.margins).max(0.0);
         let css_width = if plan.border_box {
             border_box_width
@@ -812,17 +857,19 @@ fn layout_table_row_children(
             .insert("width".to_owned(), format!("{css_width:.2}px"));
         layout_block_node(child.box_node_mut(), cb, flags, false, false, fonts);
     }
-    let row_height = children
+    let row_height = in_flow
         .iter()
         .enumerate()
-        .map(|(index, child)| {
+        .map(|(index, &child_index)| {
+            let child = &children[child_index];
             let node = child.box_node();
             node.geometry.border_box.height
                 + plans[index].margin_top
                 + plans[index].margin_bottom
         })
         .fold(0.0, f64::max);
-    for (index, child) in children.iter_mut().enumerate() {
+    for (index, &child_index) in in_flow.iter().enumerate() {
+        let child = &mut children[child_index];
         let plan = &plans[index];
         let auto_height = matches!(
             parse_length_value(&child.box_node().style.get_property("height")),
@@ -830,7 +877,7 @@ fn layout_table_row_children(
         );
         if auto_height {
             let target = (row_height - plan.margin_top - plan.margin_bottom).max(0.0);
-            let css_height = if plan.border_box {
+            let css_height = if plan.height_border_box {
                 target
             } else {
                 (target - plan.edges_vertical).max(0.0)
@@ -844,7 +891,8 @@ fn layout_table_row_children(
         }
     }
     let mut cursor = 0.0;
-    for (index, child) in children.iter_mut().enumerate() {
+    for (index, &child_index) in in_flow.iter().enumerate() {
+        let child = &mut children[child_index];
         let plan = &plans[index];
         let used_width = child.box_node().geometry.border_box.width + plan.margins;
         child.translate(

@@ -531,8 +531,9 @@ fn build_element_boxes(
     if display.is_contents() {
         return children;
     }
-    let groups_children = !matches!(display, Display::Inline);
-    if groups_children {
+    if display == Display::TableRow {
+        children = group_table_row_children(children, &style);
+    } else if !matches!(display, Display::Inline) {
         children = group_children(children, &style);
     }
     let kind = if display.is_table_wrapper() {
@@ -564,6 +565,41 @@ fn build_element_boxes(
         box_node.list_marker = list_marker;
     }
     vec![layout_box]
+}
+
+fn group_table_row_children(children: Vec<LayoutBox>, parent_style: &ComputedStyle) -> Vec<LayoutBox> {
+    let mut grouped = Vec::new();
+    let mut inline_run = Vec::new();
+    for child in children {
+        if child.is_block_level() {
+            flush_table_cell(&mut grouped, &mut inline_run, parent_style);
+            grouped.push(child);
+        } else {
+            inline_run.push(child);
+        }
+    }
+    flush_table_cell(&mut grouped, &mut inline_run, parent_style);
+    grouped
+}
+
+fn flush_table_cell(output: &mut Vec<LayoutBox>, run: &mut Vec<LayoutBox>, parent_style: &ComputedStyle) {
+    if run.is_empty() {
+        return;
+    }
+    if run.iter().all(box_is_collapsible_whitespace) {
+        run.clear();
+        return;
+    }
+    let mut style = anonymous_style(parent_style);
+    style.display = "table-cell".to_owned();
+    output.push(make_layout_box(
+        None,
+        style,
+        Display::TableCell,
+        None,
+        std::mem::take(run),
+        BoxKind::Anonymous,
+    ));
 }
 
 fn generated_text_box(text: String, parent_style: &ComputedStyle) -> LayoutBox {

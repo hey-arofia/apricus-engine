@@ -1,4 +1,5 @@
 #include "window.hpp"
+#include "keyboard.hpp"
 
 #include <SDL.h>
 
@@ -171,7 +172,8 @@ int run_window(const WindowOptions& options) {
                 if (event.key.keysym.sym == SDLK_ESCAPE && event.key.repeat == 0) {
                     running = false;
                 } else if (event.key.repeat == 0) {
-                    page->page_key(SDL_GetKeyName(event.key.keysym.sym));
+                    const std::string key = dom_key_from_sdl(event.key);
+                    page->page_key(rust::Str(key.data(), key.size()));
                     document_dirty = true;
                 }
                 break;

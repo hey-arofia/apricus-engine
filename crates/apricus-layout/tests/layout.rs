@@ -1,6 +1,6 @@
 use apricus_css::style::compute_document_styles;
 use apricus_css::value::ViewportSize;
-use apricus_dom::NodeId;
+use apricus_dom::{NodeId, NodeKind};
 use apricus_html::parse_document;
 use apricus_layout::{compute_layout, layout_document, BoxSizing, Display, LayoutBox, LayoutTree};
 
@@ -100,6 +100,65 @@ fn lays_out_table_cells_in_columns_and_equal_height_rows() {
     assert_close(c.border_box().y, 40.0);
     assert_close(d.border_box().x, 150.0);
     assert_close(d.border_box().y, 40.0);
+}
+
+#[test]
+fn table_row_inline_runs_become_anonymous_cells() {
+    let html = "<!doctype html><html><head><style>#row{display:table-row}#cell{display:table-cell}</style></head><body><div id=row>Direct <span>inline</span><div id=cell>Cell</div></div></body></html>";
+    let (document, tree) = layout_html(html, 300.0, 200.0);
+    let row_id = element_by_id(&document, "row");
+    let row = tree.find(row_id).unwrap();
+    assert!(matches!(row.children()[0], LayoutBox::AnonymousBlock(_)));
+    assert_eq!(row.children()[0].display(), &Display::TableCell);
+    let direct_text = document
+        .descendants(row_id)
+        .find(|node| matches!(document.kind(*node), Some(NodeKind::Text(text)) if text.starts_with("Direct")))
+        .unwrap();
+    assert!(!tree.find(direct_text).unwrap().text_fragments().is_empty());
+}
+
+#[test]
+fn table_cell_declared_width_keeps_margins_outside_the_border_box() {
+    let html = "<!doctype html><html><head><style>*{margin:0}html,body{margin:0}#t{width:300px}td{padding:0;border:0}#a{width:100px;margin-left:20px;margin-right:10px}</style></head><body><table id=t><tr><td id=a>A</td><td id=b>B</td></tr></table></body></html>";
+    let (document, tree) = layout_html(html, 300.0, 200.0);
+    let a = tree.find(element_by_id(&document, "a")).unwrap();
+    let b = tree.find(element_by_id(&document, "b")).unwrap();
+    assert_close(a.border_box().x, 20.0);
+    assert_close(a.border_box().width, 100.0);
+    assert_close(b.border_box().x, 130.0);
+}
+
+#[test]
+fn out_of_flow_table_cells_do_not_affect_row_allocation() {
+    let html = "<!doctype html><html><head><style>*{margin:0}html,body{margin:0}#t{width:300px}td{padding:0;border:0}#a{width:100px;height:40px}#abs{position:absolute;width:500px;height:200px}</style></head><body><table id=t><tr><td id=a>A</td><td id=abs>Out</td><td id=b>B</td></tr></table></body></html>";
+    let (document, tree) = layout_html(html, 300.0, 300.0);
+    let a = tree.find(element_by_id(&document, "a")).unwrap();
+    let b = tree.find(element_by_id(&document, "b")).unwrap();
+    assert_close(b.border_box().x, a.border_box().width);
+    assert_close(b.border_box().height, 40.0);
+    assert!(tree.find(element_by_id(&document, "abs")).unwrap().border_box().height > 40.0);
+}
+
+#[test]
+fn auto_table_cells_reserve_preferred_widths_and_quirks_stretch_border_boxes() {
+    let html = "<html><head><style>*{margin:0}html,body{margin:0}#overflow{width:100px}#overflow td{white-space:nowrap;padding:0;border:0}#quirks td{padding:10px;border:2px solid black;box-sizing:content-box}#fixed{width:50px;height:60px}</style></head><body><table id=overflow><tr><td>averylongunbreakableword</td><td>anotherlongunbreakableword</td></tr></table><table id=quirks><tr><td id=fixed>Fixed</td><td id=stretched>Stretch</td></tr></table></body></html>";
+    let (document, tree) = layout_html(html, 300.0, 300.0);
+    let overflow = tree.find(element_by_id(&document, "overflow")).unwrap();
+    let overflow_row = overflow
+        .children()
+        .iter()
+        .flat_map(|child| child.children())
+        .find(|child| child.display() == &Display::TableRow)
+        .unwrap();
+    let allocated = overflow_row
+        .children()
+        .iter()
+        .map(|cell| cell.border_box().width)
+        .sum::<f64>();
+    assert!(allocated > 100.0);
+    let fixed = tree.find(element_by_id(&document, "fixed")).unwrap();
+    let stretched = tree.find(element_by_id(&document, "stretched")).unwrap();
+    assert_close(stretched.border_box().height, fixed.border_box().height);
 }
 
 #[test]

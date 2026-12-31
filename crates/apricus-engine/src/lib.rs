@@ -18,11 +18,49 @@ pub struct NavigationRequest {
     pub body: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ResourceRequest {
+    pub method: String,
+    pub url: String,
+    pub body: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub source_url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResourceResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: HashMap<String, String>,
+    pub final_url: String,
+    pub body: Vec<u8>,
+}
+
 pub trait ResourceLoader: Send + Sync {
     fn load(&self, url: &str) -> Option<Vec<u8>>;
 
     fn submit(&self, url: &str, _body: Option<&str>) -> Option<Vec<u8>> {
         self.load(url)
+    }
+
+    fn request(&self, request: &ResourceRequest) -> Option<ResourceResponse> {
+        if !request_source_allows(&request.url, request.source_url.as_deref()) {
+            return None;
+        }
+        let method = request.method.to_ascii_uppercase();
+        if !matches!(method.as_str(), "GET" | "POST")
+            || matches!(method.as_str(), "GET") && request.body.is_some()
+        {
+            return None;
+        }
+        let body = self.submit(&request.url, request.body.as_deref())?;
+        Some(ResourceResponse {
+            status: 200,
+            status_text: "OK".to_owned(),
+            headers: HashMap::new(),
+            final_url: request.url.clone(),
+            body,
+        })
     }
 }
 
@@ -52,34 +90,154 @@ pub struct NetworkLoader;
 
 impl ResourceLoader for NetworkLoader {
     fn load(&self, url: &str) -> Option<Vec<u8>> {
-        self.submit(url, None)
+        self.request(&ResourceRequest {
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            body: None,
+            headers: HashMap::new(),
+            source_url: None,
+        })
+        .map(|response| response.body)
     }
 
     fn submit(&self, url: &str, body: Option<&str>) -> Option<Vec<u8>> {
-        let trimmed = url.trim();
+        self.request(&ResourceRequest {
+            method: if body.is_some() { "POST" } else { "GET" }.to_owned(),
+            url: url.to_owned(),
+            body: body.map(str::to_owned),
+            headers: HashMap::new(),
+            source_url: None,
+        })
+        .map(|response| response.body)
+    }
+
+    fn request(&self, request: &ResourceRequest) -> Option<ResourceResponse> {
+        let trimmed = request.url.trim();
+        if !request_source_allows(trimmed, request.source_url.as_deref()) {
+            return None;
+        }
+        if matches!(request.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+            && request.body.is_some()
+        {
+            return None;
+        }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             let config = ureq::Agent::config_builder()
                 .timeout_global(Some(std::time::Duration::from_secs(20)))
                 .max_redirects(10)
+                .http_status_as_error(false)
                 .build();
             let agent = ureq::Agent::new_with_config(config);
-            let mut response = match body {
-                Some(body) => agent
-                    .post(trimmed)
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .send(body)
+            macro_rules! with_headers {
+                ($builder:expr) => {{
+                    let mut builder = $builder;
+                    for (name, value) in &request.headers {
+                        builder = builder.header(name, value);
+                    }
+                    if request.body.is_some()
+                        && !request
+                            .headers
+                            .keys()
+                            .any(|name| name.eq_ignore_ascii_case("content-type"))
+                    {
+                        builder = builder.header(
+                            "Content-Type",
+                            "application/x-www-form-urlencoded",
+                        );
+                    }
+                    builder
+                }};
+            }
+            let mut response = match request.method.to_ascii_uppercase().as_str() {
+                "GET" => with_headers!(agent.get(trimmed)).call().ok()?,
+                "POST" => with_headers!(agent.post(trimmed))
+                    .send(request.body.as_deref().unwrap_or(""))
                     .ok()?,
-                None => agent.get(trimmed).call().ok()?,
+                "PUT" => with_headers!(agent.put(trimmed))
+                    .send(request.body.as_deref().unwrap_or(""))
+                    .ok()?,
+                "PATCH" => with_headers!(agent.patch(trimmed))
+                    .send(request.body.as_deref().unwrap_or(""))
+                    .ok()?,
+                "DELETE" => {
+                    let builder = with_headers!(agent.delete(trimmed));
+                    match request.body.as_deref() {
+                        Some(body) => builder.force_send_body().send(body).ok()?,
+                        None => builder.call().ok()?,
+                    }
+                }
+                "HEAD" => with_headers!(agent.head(trimmed)).call().ok()?,
+                "OPTIONS" => {
+                    let builder = with_headers!(agent.options(trimmed));
+                    match request.body.as_deref() {
+                        Some(body) => builder.force_send_body().send(body).ok()?,
+                        None => builder.call().ok()?,
+                    }
+                }
+                _ => return None,
             };
-            return response
+            let status = response.status();
+            let headers = response
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|value| (name.as_str().to_ascii_lowercase(), value.to_owned()))
+                })
+                .collect();
+            let final_url = ureq::ResponseExt::get_uri(&response).to_string();
+            let body = response
                 .body_mut()
                 .with_config()
                 .limit(MAX_RESOURCE_BYTES as u64)
                 .read_to_vec()
-                .ok();
+                .ok()?;
+            return Some(ResourceResponse {
+                status: status.as_u16(),
+                status_text: status.canonical_reason().unwrap_or("").to_owned(),
+                headers,
+                final_url,
+                body,
+            });
         }
-        FileLoader.load(trimmed)
+        if request.source_url.as_deref().is_some_and(is_local_source)
+            && (is_file_url(trimmed) || !has_url_scheme(trimmed))
+        {
+            let body = FileLoader.load(trimmed)?;
+            return Some(ResourceResponse {
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers: HashMap::new(),
+                final_url: trimmed.to_owned(),
+                body,
+            });
+        }
+        None
     }
+}
+
+fn is_file_url(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+}
+
+fn is_local_source(url: &str) -> bool {
+    !has_url_scheme(url) || is_file_url(url)
+}
+
+fn request_source_allows(url: &str, source_url: Option<&str>) -> bool {
+    let url = url.trim();
+    if url.starts_with("data:") {
+        return true;
+    }
+    if is_file_url(url) || !has_url_scheme(url) {
+        return source_url.is_some_and(is_local_source);
+    }
+    url::Url::parse(url)
+        .ok()
+        .is_some_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 #[derive(Default)]
@@ -124,6 +282,7 @@ pub struct LoadedPage {
 
 pub struct Page {
     runtime: script::ScriptRuntime,
+    storage: script::StorageState,
     viewport: ViewportSize,
     scroll_x: f64,
     scroll_y: f64,
@@ -134,15 +293,18 @@ pub struct Page {
 impl Page {
     pub fn load(html: &str, options: &RenderOptions<'_>) -> Self {
         let document = apricus_html::parse_document(html, false);
-        let mut runtime = script::ScriptRuntime::new(
+        let storage = script::StorageState::default();
+        let mut runtime = script::ScriptRuntime::new_with_storage(
             document,
             options.base_url,
             Arc::clone(&options.loader),
             options.viewport,
+            &storage,
         );
         runtime.run_document_scripts();
         Self {
             runtime,
+            storage,
             viewport: options.viewport,
             scroll_x: options.scroll_x,
             scroll_y: options.scroll_y,
@@ -153,24 +315,40 @@ impl Page {
 
     pub fn navigate(&mut self, url: &str, body: Option<&str>) -> bool {
         let url = resolve_url(self.base_url.as_deref(), url);
-        let Some(bytes) = self.loader.submit(&url, body) else {
-            return false;
+        self.navigate_resolved(&url, body)
+    }
+
+    fn navigate_resolved(&mut self, url: &str, body: Option<&str>) -> bool {
+        let request = ResourceRequest {
+            method: if body.is_some() { "POST" } else { "GET" }.to_owned(),
+            url: url.to_owned(),
+            body: body.map(str::to_owned),
+            headers: HashMap::new(),
+            source_url: self.base_url.clone(),
         };
-        if bytes.len() > MAX_RESOURCE_BYTES {
+        if !request_source_allows(&request.url, request.source_url.as_deref()) {
             return false;
         }
-        let html = String::from_utf8_lossy(&bytes);
+        let Some(response) = self.loader.request(&request) else {
+            return false;
+        };
+        if response.body.len() > MAX_RESOURCE_BYTES {
+            return false;
+        }
+        let html = String::from_utf8_lossy(&response.body);
         let html = html.strip_prefix('\u{feff}').unwrap_or(&html);
         let document = apricus_html::parse_document(html, false);
-        let mut runtime = script::ScriptRuntime::new(
+        let final_url = response.final_url;
+        let mut runtime = script::ScriptRuntime::new_with_storage(
             document,
-            Some(&url),
+            Some(&final_url),
             Arc::clone(&self.loader),
             self.viewport,
+            &self.storage,
         );
         runtime.run_document_scripts();
         self.runtime = runtime;
-        self.base_url = Some(url);
+        self.base_url = Some(final_url);
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         true
@@ -184,7 +362,7 @@ impl Page {
         let Some(request) = self.runtime.take_navigation() else {
             return false;
         };
-        self.navigate(&request.url, request.body.as_deref())
+        self.navigate_resolved(&request.url, request.body.as_deref())
     }
 
     pub fn render(&self) -> DisplayList {
@@ -228,8 +406,10 @@ impl Page {
     }
 
     pub fn poll(&mut self) -> bool {
+        let revision = self.runtime.paint_revision();
         self.runtime.tick();
-        self.follow_navigation()
+        let changed = self.runtime.paint_revision() != revision;
+        self.follow_navigation() || changed
     }
 
     pub fn title(&self) -> Option<String> {
@@ -274,8 +454,9 @@ pub fn load_page(html: &str, options: &RenderOptions<'_>) -> LoadedPage {
         &resolver.media,
     );
     let loader = Arc::clone(&options.loader);
+    let base_url = options.base_url.map(str::to_owned);
     resolver.stylesheet_loader = Some(Box::new(move |url: &str| {
-        fetch_text(loader.as_ref(), url)
+        fetch_text_from(loader.as_ref(), url, base_url.as_deref())
     }));
     let styles = resolver.resolve(&document);
     let images = load_images(
@@ -362,7 +543,7 @@ pub fn load_stylesheets(
                 continue;
             }
             let url = resolve_url(base_url, href);
-            let Some(css) = fetch_text(loader, &url) else {
+            let Some(css) = fetch_text_from(loader, &url, base_url) else {
                 continue;
             };
             sheets.push(LoadedStylesheet {
@@ -416,10 +597,26 @@ fn is_stylesheet_link(document: &Document, node: apricus_dom::NodeId) -> bool {
 }
 
 pub fn fetch_bytes(loader: &dyn ResourceLoader, url: &str) -> Option<Vec<u8>> {
+    fetch_bytes_from(loader, url, None)
+}
+
+fn fetch_bytes_from(
+    loader: &dyn ResourceLoader,
+    url: &str,
+    source_url: Option<&str>,
+) -> Option<Vec<u8>> {
     let bytes = if url.trim_start().starts_with("data:") {
         decode_data_url(url)?
     } else {
-        loader.load(url)?
+        loader
+            .request(&ResourceRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                body: None,
+                headers: HashMap::new(),
+                source_url: source_url.map(str::to_owned),
+            })?
+            .body
     };
     if bytes.len() > MAX_RESOURCE_BYTES {
         return None;
@@ -428,28 +625,42 @@ pub fn fetch_bytes(loader: &dyn ResourceLoader, url: &str) -> Option<Vec<u8>> {
 }
 
 pub fn fetch_text(loader: &dyn ResourceLoader, url: &str) -> Option<String> {
-    let bytes = fetch_bytes(loader, url)?;
+    fetch_text_from(loader, url, None)
+}
+
+fn fetch_text_from(
+    loader: &dyn ResourceLoader,
+    url: &str,
+    source_url: Option<&str>,
+) -> Option<String> {
+    let bytes = fetch_bytes_from(loader, url, source_url)?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
     Some(text)
 }
 
-pub(crate) fn fetch_text_with_body(
+pub(crate) fn fetch_text_request(
     loader: &dyn ResourceLoader,
-    url: &str,
-    body: Option<&str>,
-) -> Option<String> {
-    let bytes = if url.trim_start().starts_with("data:") {
-        decode_data_url(url)?
-    } else {
-        loader.submit(url, body)?
-    };
-    if bytes.len() > MAX_RESOURCE_BYTES {
+    request: &ResourceRequest,
+) -> Option<ResourceResponse> {
+    if !request_source_allows(&request.url, request.source_url.as_deref()) {
         return None;
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
-    Some(text)
+    let response = if request.url.trim_start().starts_with("data:") {
+        ResourceResponse {
+            status: 200,
+            status_text: "OK".to_owned(),
+            headers: HashMap::new(),
+            final_url: request.url.clone(),
+            body: decode_data_url(&request.url)?,
+        }
+    } else {
+        loader.request(request)?
+    };
+    if response.body.len() > MAX_RESOURCE_BYTES {
+        return None;
+    }
+    Some(response)
 }
 
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
@@ -525,7 +736,7 @@ pub(crate) fn load_images(
             continue;
         }
         let resolved = resolve_url(base_url, &raw);
-        let Some(bytes) = fetch_bytes(loader, &resolved) else {
+        let Some(bytes) = fetch_bytes_from(loader, &resolved, base_url) else {
             continue;
         };
         let Some(resource) = decode_image(&bytes) else {
@@ -546,8 +757,21 @@ pub fn resolve_url(base: Option<&str>, reference: &str) -> String {
     if lower.starts_with("data:") || lower.starts_with("javascript:") {
         return reference.to_owned();
     }
+    if is_windows_drive_path(reference) {
+        return reference.to_owned();
+    }
+    if has_url_scheme(reference) {
+        return reference.to_owned();
+    }
     let Some(base) = base.filter(|value| !value.trim().is_empty()) else {
         return reference.to_owned();
+    };
+    let normalized_base;
+    let base = if is_windows_drive_path(base) {
+        normalized_base = base.replace('\\', "/");
+        normalized_base.as_str()
+    } else {
+        base
     };
     if has_url_scheme(base) {
         if let Ok(base_url) = url::Url::parse(base) {
@@ -570,12 +794,7 @@ pub fn resolve_url(base: Option<&str>, reference: &str) -> String {
 }
 
 fn has_url_scheme(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'/' | b'\\')
-    {
+    if is_windows_drive_path(value) {
         return false;
     }
     if value.starts_with("//") {
@@ -592,6 +811,14 @@ fn has_url_scheme(value: &str) -> bool {
         }
     }
     false
+}
+
+fn is_windows_drive_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
 }
 
 fn url_to_path(url: &str) -> Option<PathBuf> {
@@ -612,7 +839,20 @@ fn url_to_path(url: &str) -> Option<PathBuf> {
     if let Some(rest) = trimmed.strip_prefix("file:") {
         return url::Url::parse("file://").ok()?.join(rest).ok()?.to_file_path().ok();
     }
-    Some(PathBuf::from(trimmed))
+    let path_end = trimmed
+        .rfind('/')
+        .map_or(0, |slash| slash + 1);
+    let query = trimmed[path_end..].find('?').map(|index| path_end + index);
+    let fragment = trimmed[path_end..].find('#').map(|index| path_end + index);
+    let suffix = match (query, fragment) {
+        (Some(query), Some(fragment)) => Some(query.min(fragment)),
+        (Some(query), None) => Some(query),
+        (None, Some(fragment)) => Some(fragment),
+        (None, None) => None,
+    };
+    Some(PathBuf::from(
+        suffix.map_or(trimmed, |index| &trimmed[..index]),
+    ))
 }
 
 pub fn decode_data_url(url: &str) -> Option<Vec<u8>> {
@@ -696,6 +936,32 @@ fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use apricus_core::{Color, DisplayCommand};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingLoader {
+        requests: Mutex<Vec<ResourceRequest>>,
+    }
+
+    impl ResourceLoader for RecordingLoader {
+        fn load(&self, _url: &str) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn request(&self, request: &ResourceRequest) -> Option<ResourceResponse> {
+            self.requests.lock().unwrap().push(request.clone());
+            if request.url.ends_with("/failed") {
+                return None;
+            }
+            Some(ResourceResponse {
+                status: 404,
+                status_text: "Not Found".to_owned(),
+                headers: HashMap::from([("x-test".to_owned(), "response".to_owned())]),
+                final_url: request.url.clone(),
+                body: b"missing".to_vec(),
+            })
+        }
+    }
 
     fn viewport() -> ViewportSize {
         ViewportSize {
@@ -1156,14 +1422,280 @@ mod tests {
     }
 
     #[test]
+    fn event_flags_are_per_event_and_same_target_handlers_finish() {
+        let html = r#"<!doctype html><html><body>
+          <button id="b">Go</button>
+          <script>
+            var b = document.getElementById('b');
+            var retained;
+            b.addEventListener('nested', function(){ console.log('nested'); });
+            b.addEventListener('custom', function(e) {
+              retained = e;
+              e.preventDefault();
+              b.dispatchEvent({type:'nested'});
+              console.log('retained ' + retained.defaultPrevented);
+            });
+            b.addEventListener('custom', function(){ console.log('second listener'); });
+            b.oncustom = function(){ console.log('property handler'); };
+            document.addEventListener('custom', function(e) {
+              console.log('document target ' + (this === document) + ' ' + (e.currentTarget === document));
+            });
+            b.addEventListener('stopped', function(e){ e.stopPropagation(); console.log('stop first'); });
+            b.addEventListener('stopped', function(){ console.log('stop second'); });
+            b.onstopped = function(){ console.log('stop property'); };
+            document.body.addEventListener('stopped', function(){ console.log('should not bubble'); });
+            console.log('results ' + b.dispatchEvent({type:'custom'}) + ' ' + b.dispatchEvent({type:'nested'}));
+            b.dispatchEvent({type:'stopped'});
+          </script>
+        </body></html>"#;
+        let page = Page::load(html, &page_options_with(Arc::new(MemoryLoader::new())));
+        let console = page.console();
+        assert!(console.iter().any(|line| line == "retained true"), "{console:?}");
+        assert!(console.iter().any(|line| line == "results false true"), "{console:?}");
+        assert!(
+            console.iter().any(|line| line == "document target true true"),
+            "{console:?}"
+        );
+        for expected in ["second listener", "property handler", "stop first", "stop second", "stop property"] {
+            assert!(console.iter().any(|line| line == expected), "{console:?}");
+        }
+        assert!(!console.iter().any(|line| line == "should not bubble"), "{console:?}");
+    }
+
+    #[test]
+    fn load_handler_runs_once_and_return_false_cancels_default_action() {
+        let loader = MemoryLoader::new()
+            .insert("https://site.test/next", "<title>Navigated</title>");
+        let html = r#"<!doctype html><html><body>
+          <a id="link" href="/next">Next</a>
+          <script>
+            var count = 0;
+            window.onload = function(){ count++; console.log('load count ' + count); };
+            document.getElementById('link').onclick = function(){ return false; };
+          </script>
+        </body></html>"#;
+        let mut page = Page::load(html, &page_options_with(Arc::new(loader)));
+        assert_eq!(
+            page.console().iter().filter(|line| *line == "load count 1").count(),
+            1
+        );
+        page.eval("document.getElementById('link').click()");
+        assert_ne!(page.title().as_deref(), Some("Navigated"));
+    }
+
+    #[test]
+    fn form_submit_event_values_encoding_and_query_replacement_are_consistent() {
+        let loader = MemoryLoader::new().insert(
+            "https://site.test/submit?a%3Db=after&memo=edited+text&choice=fr#done",
+            "<title>Submitted</title>",
+        );
+        let html = r#"<!doctype html><html><body>
+          <form id="form" action="/submit?old=discard#done">
+            <input id="field" name="a=b" value="initial">
+            <textarea id="memo" name="memo">original</textarea>
+            <select id="choice" name="choice"><option value="en">English</option><option value="fr">French</option></select>
+            <button id="send" type="submit">Send</button>
+          </form>
+          <script>
+            field = document.getElementById('field');
+            var memo = document.getElementById('memo');
+            var choice = document.getElementById('choice');
+            field.value = 'before';
+            memo.value = 'edited text';
+            choice.value = 'fr';
+            console.log('values ' + field.value + ' ' + memo.value + ' ' + choice.value);
+            document.getElementById('form').addEventListener('submit', function() { field.value = 'after'; });
+          </script>
+        </body></html>"#;
+        let mut page = Page::load(html, &page_options_with(Arc::new(loader)));
+        assert!(page.console().iter().any(|line| line == "values before edited text fr"));
+        page.eval("document.getElementById('send').click()");
+        assert_eq!(page.title().as_deref(), Some("Submitted"));
+    }
+
+    #[test]
+    fn disabled_submit_controls_do_not_navigate() {
+        let loader = MemoryLoader::new().insert(
+            "https://site.test/submit?x=1",
+            "<title>Unexpected</title>",
+        );
+        let html = r#"<form action="/submit"><input name="x" value="1"><button id="send" disabled>Go</button></form>"#;
+        let mut page = Page::load(html, &page_options_with(Arc::new(loader)));
+        page.eval("document.getElementById('send').click()");
+        assert_ne!(page.title().as_deref(), Some("Unexpected"));
+    }
+
+    #[test]
+    fn fetch_and_xhr_preserve_request_and_response_metadata() {
+        let loader = Arc::new(RecordingLoader::default());
+        let html = r#"<script>
+          fetch('/resource', {method:'POST', body:'payload', headers:{'X-Test':'request'}})
+            .then(function(response) {
+              console.log('fetch ' + response.ok + ' ' + response.status + ' ' + response.headers.get('X-Test'));
+            });
+          var xhr = new XMLHttpRequest();
+          xhr.open('PATCH', '/resource');
+          xhr.setRequestHeader('X-Xhr', 'header');
+          xhr.onload = function(){ console.log('xhr load ' + xhr.status); };
+          xhr.onerror = function(){ console.log('xhr error'); };
+          xhr.send('patch body');
+          var failed = new XMLHttpRequest();
+          failed.open('GET', '/failed');
+          failed.onload = function(){ console.log('failed load'); };
+          failed.onerror = function(){ console.log('failed error'); };
+          failed.send();
+          fetch('/resource', {method:'TRACE'}).catch(function(){ console.log('unsupported method'); });
+        </script>"#;
+        let page = Page::load(html, &page_options_with(loader.clone()));
+        let console = page.console();
+        assert!(console.iter().any(|line| line == "fetch false 404 response"), "{console:?}");
+        assert!(console.iter().any(|line| line == "xhr load 404"), "{console:?}");
+        assert!(console.iter().any(|line| line == "failed error"), "{console:?}");
+        assert!(console.iter().any(|line| line == "unsupported method"), "{console:?}");
+        assert!(!console.iter().any(|line| line == "failed load"), "{console:?}");
+        let requests = loader.requests.lock().unwrap();
+        let fetch = requests.iter().find(|request| request.method == "POST").unwrap();
+        assert_eq!(fetch.body.as_deref(), Some("payload"));
+        assert_eq!(fetch.headers.get("x-test").map(String::as_str), Some("request"));
+        let xhr = requests.iter().find(|request| request.method == "PATCH").unwrap();
+        assert_eq!(xhr.body.as_deref(), Some("patch body"));
+        assert_eq!(xhr.headers.get("x-xhr").map(String::as_str), Some("header"));
+    }
+
+    #[test]
+    fn network_loader_applies_source_policy_and_strips_plain_path_suffixes() {
+        let directory = std::env::temp_dir().join(format!(
+            "apricus?base#{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let document = directory.join("index.html");
+        let resource = directory.join("asset.txt");
+        std::fs::write(&document, "local").unwrap();
+        std::fs::write(&resource, "asset").unwrap();
+        let resource_url = format!("{}?mode=1#part", resource.display());
+        let loader = NetworkLoader;
+        let local = loader.request(&ResourceRequest {
+            method: "GET".to_owned(),
+            url: resource_url.clone(),
+            body: None,
+            headers: HashMap::new(),
+            source_url: Some(document.display().to_string()),
+        });
+        assert_eq!(local.as_ref().map(|response| response.body.as_slice()), Some(b"asset".as_slice()));
+        assert_eq!(local.unwrap().final_url, resource_url);
+        let remote_source = Some("https://remote.test/index.html".to_owned());
+        let blocked = loader.request(&ResourceRequest {
+            method: "GET".to_owned(),
+            url: resource_url,
+            body: None,
+            headers: HashMap::new(),
+            source_url: remote_source.clone(),
+        });
+        assert!(blocked.is_none());
+        let file_url = url::Url::from_file_path(&resource).unwrap().to_string();
+        assert!(loader
+            .request(&ResourceRequest {
+                method: "GET".to_owned(),
+                url: file_url,
+                body: None,
+                headers: HashMap::new(),
+                source_url: remote_source,
+            })
+            .is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn navigation_uses_redirect_destination_as_document_base() {
+        #[derive(Default)]
+        struct RedirectLoader(Mutex<Vec<ResourceRequest>>);
+        impl ResourceLoader for RedirectLoader {
+            fn load(&self, _url: &str) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn request(&self, request: &ResourceRequest) -> Option<ResourceResponse> {
+                self.0.lock().unwrap().push(request.clone());
+                let (final_url, body) = if request.url.ends_with("/start") {
+                    (
+                        "https://site.test/dir/final.html",
+                        "<script>console.log('url ' + document.URL); fetch('data.json').then(function(r){return r.text()}).then(function(t){console.log('data ' + t)});</script>",
+                    )
+                } else {
+                    (request.url.as_str(), "loaded")
+                };
+                Some(ResourceResponse {
+                    status: 200,
+                    status_text: "OK".to_owned(),
+                    headers: HashMap::new(),
+                    final_url: final_url.to_owned(),
+                    body: body.as_bytes().to_vec(),
+                })
+            }
+        }
+        let loader = Arc::new(RedirectLoader::default());
+        let mut page = Page::load(
+            "<a id='go' href='/start'>Go</a>",
+            &RenderOptions {
+                viewport: viewport(),
+                base_url: Some("https://site.test/index.html"),
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                loader: loader.clone(),
+                fonts: None,
+            },
+        );
+        page.eval("document.getElementById('go').click()");
+        assert_eq!(page.base_url.as_deref(), Some("https://site.test/dir/final.html"));
+        assert!(page.console().iter().any(|line| line == "url https://site.test/dir/final.html"));
+        assert!(loader
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.url == "https://site.test/dir/data.json"));
+    }
+
+    #[test]
+    fn storage_survives_same_origin_navigation_but_is_origin_scoped() {
+        let loader = MemoryLoader::new()
+            .insert(
+                "https://site.test/next",
+                "<script>console.log('same ' + localStorage.getItem('k') + ' ' + sessionStorage.getItem('s'))</script><a id='other' href='https://other.test/page'>Other</a>",
+            )
+            .insert(
+                "https://other.test/page",
+                "<script>console.log('other ' + localStorage.getItem('k') + ' ' + sessionStorage.getItem('s'))</script>",
+            );
+        let html = r#"<script>localStorage.setItem('k','v'); sessionStorage.setItem('s','t');</script><a id="next" href="/next">Next</a>"#;
+        let mut page = Page::load(html, &page_options_with(Arc::new(loader)));
+        page.eval("document.getElementById('next').click()");
+        assert!(page.console().iter().any(|line| line == "same v t"), "{:?}", page.console());
+        page.eval("document.getElementById('other').click()");
+        assert!(page.console().iter().any(|line| line == "other null null"), "{:?}", page.console());
+    }
+
+    #[test]
+    fn poll_reports_dom_changes_without_navigation() {
+        let mut page = Page::load(
+            "<body><div id='out'></div></body>",
+            &page_options_with(Arc::new(MemoryLoader::new())),
+        );
+        page.eval("setTimeout(function(){document.getElementById('out').textContent='changed'}, 10)");
+        assert!(page.poll());
+        assert!(page.dump_dom().contains("changed"));
+    }
+
+    #[test]
     fn fetch_and_xhr_read_resources() {
         let loader = MemoryLoader::new().insert("https://site.test/data.json", r#"{"value":42}"#);
         let html = r#"<!doctype html><html><body><script>
           fetch('/data.json').then(function(r){ console.log('status ' + r.ok + ' ' + r.status + ' ' + r.url); return r.json(); }).then(function(d){ console.log('value ' + d.value); });
           var xhr = new XMLHttpRequest(); xhr.open('GET', '/data.json'); xhr.send(); console.log('xhr ' + xhr.status + ' ' + xhr.responseText);
-          fetch('/missing.json').then(function(r){ console.log('missing ' + r.ok + ' ' + r.status); });
+          fetch('/missing.json').then(function(r){ console.log('missing ' + r.ok + ' ' + r.status); }).catch(function(){ console.log('missing false 0'); });
         </script></body></html>"#;
-        let mut page = Page::load(html, &page_options_with(Arc::new(loader)));
+        let page = Page::load(html, &page_options_with(Arc::new(loader)));
         assert!(page.script_errors().is_empty(), "{:?}", page.script_errors());
         let console = page.console();
         assert!(
@@ -1228,8 +1760,20 @@ mod tests {
             "https://site.test/c.css"
         );
         assert_eq!(
+            resolve_url(Some("/tmp/site/index.html"), "https://cdn.test/a.css"),
+            "https://cdn.test/a.css"
+        );
+        assert_eq!(
             resolve_url(Some("/tmp/site/index.html"), "css/site.css"),
             "/tmp/site/css/site.css"
+        );
+        assert_eq!(
+            resolve_url(Some("C:\\site\\index.html"), "next.html"),
+            "C:/site/next.html"
+        );
+        assert_eq!(
+            url_to_path("/tmp/site?folder/index.html?mode=1#top"),
+            Some(PathBuf::from("/tmp/site?folder/index.html"))
         );
         assert_eq!(
             decode_data_url("data:text/css;base64,YXtjb2xvcjpyZWR9").unwrap(),

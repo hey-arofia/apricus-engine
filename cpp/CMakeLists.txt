@@ -36,4 +36,13 @@ if(BUILD_TESTING)
     target_link_libraries(apricus_gfx_tests PRIVATE apricus_gfx)
     target_compile_options(apricus_gfx_tests PRIVATE ${APRICUS_WARNING_FLAGS})
     add_test(NAME gfx_tests COMMAND apricus_gfx_tests)
+
+    add_executable(apricus_keyboard_tests shell/tests/keyboard_tests.cpp)
+    target_include_directories(apricus_keyboard_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/shell/src"
+        ${SDL2_INCLUDE_DIRS}
+    )
+    target_link_libraries(apricus_keyboard_tests PRIVATE ${APRICUS_SDL2_TARGET})
+    target_compile_options(apricus_keyboard_tests PRIVATE ${APRICUS_WARNING_FLAGS})
+    add_test(NAME keyboard_tests COMMAND apricus_keyboard_tests)
 endif()
