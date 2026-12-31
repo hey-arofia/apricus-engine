@@ -1343,6 +1343,8 @@ mod tests {
                 b.classList.add('three');
                 b.classList.remove('one');
                 console.log('toggle', b.classList.toggle('x'), b.classList.contains('x'), b.className);
+                console.log('replace same', b.classList.replace('two', 'two'), b.classList.contains('two'));
+                console.log('toggle force', b.classList.toggle('null-token', null), b.classList.toggle('undefined-token', undefined));
                 var list = document.getElementById('list');
                 console.log('selectors', list.matches('.outer'), list.querySelector('.item').closest('.outer') === list, list.contains(document.getElementById('deep')), list.getElementsByClassName('item').length);
                 localStorage.setItem('key', 'value');
@@ -1371,6 +1373,8 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let console = page.console();
         assert!(console.iter().any(|line| line == "toggle true true two three x"), "{console:?}");
+        assert!(console.iter().any(|line| line == "replace same true true"), "{console:?}");
+        assert!(console.iter().any(|line| line == "toggle force false false"), "{console:?}");
         assert!(console.iter().any(|line| line == "selectors true true true 1"), "{console:?}");
         assert!(console.iter().any(|line| line == "storage value 1 1 null"), "{console:?}");
         assert!(console.iter().any(|line| line == "cookie a=1; b=2"), "{console:?}");
@@ -1463,6 +1467,23 @@ mod tests {
     }
 
     #[test]
+    fn add_event_listener_return_false_does_not_cancel_dispatch() {
+        let html = r#"<button id="b"></button><script>
+          var b = document.getElementById('b');
+          b.addEventListener('custom', function(){ return false; });
+          console.log('dispatch result ' + b.dispatchEvent({type:'custom'}));
+        </script>"#;
+        let page = Page::load(html, &page_options_with(Arc::new(MemoryLoader::new())));
+        assert!(
+            page.console()
+                .iter()
+                .any(|line| line == "dispatch result true"),
+            "{:?}",
+            page.console()
+        );
+    }
+
+    #[test]
     fn load_handler_runs_once_and_return_false_cancels_default_action() {
         let loader = MemoryLoader::new()
             .insert("https://site.test/next", "<title>Navigated</title>");
@@ -1523,6 +1544,20 @@ mod tests {
         let mut page = Page::load(html, &page_options_with(Arc::new(loader)));
         page.eval("document.getElementById('send').click()");
         assert_ne!(page.title().as_deref(), Some("Unexpected"));
+    }
+
+    #[test]
+    fn canceled_submit_event_does_not_navigate() {
+        let loader = MemoryLoader::new().insert(
+            "https://site.test/submit?x=1",
+            "<title>Unexpected</title>",
+        );
+        let html = r#"<form action="/submit"><input name="x" value="1"><button id="send">Go</button></form>
+          <script>document.querySelector('form').addEventListener('submit', function(event) { event.preventDefault(); });</script>"#;
+        let mut page = Page::load(html, &page_options_with(Arc::new(loader)));
+        page.eval("document.getElementById('send').click()");
+        assert_ne!(page.title().as_deref(), Some("Unexpected"));
+        assert!(page.pending_navigation().is_none());
     }
 
     #[test]

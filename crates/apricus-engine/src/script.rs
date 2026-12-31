@@ -10,22 +10,178 @@ use apricus_core::DisplayList;
 use apricus_dom::{Document, Namespace, NodeId, NodeKind};
 use apricus_layout::LayoutTree;
 use boa_engine::{
+    context::time::JsInstant,
+    job::{GenericJob, Job, JobExecutor, NativeAsyncJob, PromiseJob},
     js_string, native_function::NativeFunctionPointer, object::builtins::JsArray,
     object::FunctionObjectBuilder, object::ObjectInitializer, property::Attribute as JsAttribute,
     property::PropertyDescriptor, Context, JsObject, JsResult, JsString, JsValue, NativeFunction,
     Source,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
+use std::thread;
 
 const LOOP_LIMIT: u64 = 10_000_000;
 const RECURSION_LIMIT: usize = 256;
 const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TIMER_RUNS: usize = 1024;
+const MAX_JOBS_PER_DRAIN: usize = 1024;
 const WINDOW_LISTENER_KEY: u32 = u32::MAX;
+
+#[derive(Default)]
+struct BoundedJobExecutor {
+    async_jobs: RefCell<VecDeque<NativeAsyncJob>>,
+    finalization_jobs: RefCell<VecDeque<NativeAsyncJob>>,
+    promise_jobs: RefCell<VecDeque<PromiseJob>>,
+    generic_jobs: RefCell<VecDeque<GenericJob>>,
+    clock_jobs: RefCell<BTreeMap<JsInstant, VecDeque<Job>>>,
+}
+
+struct ThreadWaker(thread::Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+impl JobExecutor for BoundedJobExecutor {
+    fn enqueue_job(self: Rc<Self>, job: Job, context: &mut Context) {
+        match job {
+            Job::AsyncJob(job) => self.async_jobs.borrow_mut().push_back(job),
+            Job::FinalizationRegistryCleanupJob(job) => {
+                self.finalization_jobs.borrow_mut().push_back(job)
+            }
+            Job::PromiseJob(job) => self.promise_jobs.borrow_mut().push_back(job),
+            Job::GenericJob(job) => self.generic_jobs.borrow_mut().push_back(job),
+            Job::TimeoutJob(job) => {
+                let due = context.clock().now() + job.timeout();
+                self.clock_jobs
+                    .borrow_mut()
+                    .entry(due)
+                    .or_default()
+                    .push_back(Job::TimeoutJob(job));
+            }
+            Job::IntervalJob(job) => {
+                let due = context.clock().now() + job.interval();
+                self.clock_jobs
+                    .borrow_mut()
+                    .entry(due)
+                    .or_default()
+                    .push_back(Job::IntervalJob(job));
+            }
+            _ => unreachable!("unsupported Boa job type"),
+        }
+    }
+
+    fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
+        for _ in 0..MAX_JOBS_PER_DRAIN {
+            let job = self
+                .async_jobs
+                .borrow_mut()
+                .pop_front()
+                .map(Job::AsyncJob)
+                .or_else(|| {
+                    self.finalization_jobs
+                        .borrow_mut()
+                        .pop_front()
+                        .map(Job::FinalizationRegistryCleanupJob)
+                })
+                .or_else(|| self.take_due_clock_job(context.clock().now()))
+                .or_else(|| {
+                    self.promise_jobs
+                        .borrow_mut()
+                        .pop_front()
+                        .map(Job::PromiseJob)
+                })
+                .or_else(|| {
+                    self.generic_jobs
+                        .borrow_mut()
+                        .pop_front()
+                        .map(Job::GenericJob)
+                });
+            let Some(job) = job else {
+                break;
+            };
+            self.run_job(job, context)?;
+            context.clear_kept_objects();
+        }
+        Ok(())
+    }
+}
+
+impl BoundedJobExecutor {
+    fn take_due_clock_job(&self, now: JsInstant) -> Option<Job> {
+        let mut jobs = self.clock_jobs.borrow_mut();
+        let (&due, _) = jobs.first_key_value()?;
+        if due > now {
+            return None;
+        }
+        let mut due_jobs = jobs.remove(&due)?;
+        let job = due_jobs.pop_front()?;
+        if !due_jobs.is_empty() {
+            jobs.insert(due, due_jobs);
+        }
+        Some(job)
+    }
+
+    fn reschedule_interval(&self, job: boa_engine::job::IntervalJob, due: JsInstant) {
+        self.clock_jobs
+            .borrow_mut()
+            .entry(due)
+            .or_default()
+            .push_back(Job::IntervalJob(job));
+    }
+
+    fn run_job(&self, job: Job, context: &mut Context) -> JsResult<()> {
+        match job {
+            Job::AsyncJob(job) | Job::FinalizationRegistryCleanupJob(job) => {
+                let context = RefCell::new(context);
+                block_on(job.call(&context)).map(|_| ())
+            }
+            Job::PromiseJob(job) => job.call(context).map(|_| ()),
+            Job::GenericJob(job) => job.call(context).map(|_| ()),
+            Job::TimeoutJob(job) => {
+                if !job.cancelled() {
+                    job.call(context)?;
+                }
+                Ok(())
+            }
+            Job::IntervalJob(job) => {
+                if !job.cancelled() {
+                    let due = context.clock().now() + job.interval();
+                    job.call(context)?;
+                    if !job.cancelled() {
+                        self.reschedule_interval(job, due);
+                    }
+                }
+                Ok(())
+            }
+            _ => unreachable!("unsupported Boa job type"),
+        }
+    }
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut task_context = TaskContext::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut task_context) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct ScriptOutcome {
@@ -224,7 +380,10 @@ impl ScriptRuntime {
             navigation: Rc::new(RefCell::new(None)),
         };
 
-        let mut context = Context::default();
+        let mut context = Context::builder()
+            .job_executor(Rc::new(BoundedJobExecutor::default()))
+            .build()
+            .expect("script context should build");
         let mut limits = context.runtime_limits();
         limits.set_loop_iteration_limit(LOOP_LIMIT);
         limits.set_recursion_limit(RECURSION_LIMIT);
@@ -3423,6 +3582,45 @@ fn class_list_length_get(
         .map(|raw| class_tokens(raw, context).len())
         .unwrap_or(0);
     Ok(JsValue::from(count as f64))
+}
+
+#[cfg(test)]
+mod job_executor_tests {
+    use super::*;
+
+    #[test]
+    fn job_drain_budget_preserves_queued_promise_jobs() {
+        let mut context = Context::builder()
+            .job_executor(Rc::new(BoundedJobExecutor::default()))
+            .build()
+            .expect("test context should build");
+        context
+            .eval(Source::from_bytes(
+                "globalThis.count = 0; \
+                 function enqueueNext() { \
+                   globalThis.count++; \
+                   if (globalThis.count < 1100) Promise.resolve().then(enqueueNext); \
+                 } \
+                 Promise.resolve().then(enqueueNext);",
+            ))
+            .unwrap();
+
+        context.run_jobs().unwrap();
+        let count = context
+            .eval(Source::from_bytes("globalThis.count"))
+            .unwrap()
+            .to_number(&mut context)
+            .unwrap();
+        assert_eq!(count, MAX_JOBS_PER_DRAIN as f64);
+
+        context.run_jobs().unwrap();
+        let count = context
+            .eval(Source::from_bytes("globalThis.count"))
+            .unwrap()
+            .to_number(&mut context)
+            .unwrap();
+        assert_eq!(count, 1100.0);
+    }
 }
 
 fn build_storage_object(context: &mut Context, kind: &str) -> JsResult<JsObject> {
