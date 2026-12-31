@@ -385,8 +385,21 @@ fn layout_block_node(
     };
     let has_block_children = node.children.iter().any(LayoutBox::is_block_level);
     let is_flex = matches!(display, Display::Flex | Display::InlineFlex);
+    let is_table_row = display == Display::TableRow;
     let (intrinsic_height, effective_top, effective_bottom, children_through) =
-        if is_flex {
+        if is_table_row {
+            let height = layout_table_row_children(
+                &mut node.children,
+                content_width,
+                content_x,
+                content_y,
+                child_cb,
+                flags,
+                fonts,
+            );
+            node.baseline = None;
+            (height, own_margin_top, own_margin_bottom, false)
+        } else if is_flex {
             let root_style = node.style.clone();
             let result = layout_flex_children(
                 &mut node.children,
@@ -698,6 +711,149 @@ fn layout_flex_children(
         effective_bottom: 0.0,
         all_through: false,
     }
+}
+
+fn layout_table_row_children(
+    children: &mut [LayoutBox],
+    content_width: f64,
+    content_x: f64,
+    content_y: f64,
+    cb: ContainingBlock,
+    flags: LayoutFlags,
+    fonts: &FontDatabase,
+) -> f64 {
+    if children.is_empty() {
+        return 0.0;
+    }
+    struct CellPlan {
+        preferred: f64,
+        declared: Option<f64>,
+        margins: f64,
+        margin_left: f64,
+        margin_top: f64,
+        margin_bottom: f64,
+        edges_horizontal: f64,
+        edges_vertical: f64,
+        border_box: bool,
+    }
+    let plans: Vec<CellPlan> = children
+        .iter()
+        .map(|child| {
+            let node = child.box_node();
+            let borders = used_borders(&node.style);
+            let paddings = used_paddings(&node.style, content_width);
+            let edges_horizontal = borders.horizontal() + paddings.horizontal();
+            let edges_vertical = borders.vertical() + paddings.vertical();
+            let border_box = matches!(
+                BoxSizing::parse(&node.style.get_property("box-sizing")),
+                BoxSizing::BorderBox
+            );
+            let declared = resolve_length(
+                parse_length_value(&node.style.get_property("width")),
+                Some(content_width),
+            )
+            .map(|width| {
+                if border_box {
+                    width.max(edges_horizontal)
+                } else {
+                    width.max(0.0) + edges_horizontal
+                }
+            });
+            let preferred = preferred_width(node, content_width, fonts);
+            let (_, margin_left) =
+                resolve_margin(&node.style.get_property("margin-left"), content_width);
+            let (_, margin_right) =
+                resolve_margin(&node.style.get_property("margin-right"), content_width);
+            let (_, margin_top) =
+                resolve_margin(&node.style.get_property("margin-top"), content_width);
+            let (_, margin_bottom) =
+                resolve_margin(&node.style.get_property("margin-bottom"), content_width);
+            CellPlan {
+                preferred,
+                declared,
+                margins: (margin_left + margin_right).max(0.0),
+                margin_left,
+                margin_top,
+                margin_bottom,
+                edges_horizontal,
+                edges_vertical,
+                border_box,
+            }
+        })
+        .collect();
+    let fixed: f64 = plans
+        .iter()
+        .filter_map(|plan| plan.declared.map(|width| width + plan.margins))
+        .sum();
+    let auto_count = plans.iter().filter(|plan| plan.declared.is_none()).count();
+    let remaining = (content_width - fixed).max(0.0);
+    let share = if auto_count > 0 {
+        remaining / auto_count as f64
+    } else {
+        0.0
+    };
+    let widths: Vec<f64> = plans
+        .iter()
+        .map(|plan| match plan.declared {
+            Some(width) => width,
+            None => share.max(plan.preferred.min(content_width)),
+        })
+        .collect();
+    for (child, (plan, width)) in children.iter_mut().zip(plans.iter().zip(widths.iter())) {
+        let border_box_width = (width - plan.margins).max(0.0);
+        let css_width = if plan.border_box {
+            border_box_width
+        } else {
+            (border_box_width - plan.edges_horizontal).max(0.0)
+        };
+        let style = &mut child.box_node_mut().style;
+        style
+            .values
+            .insert("width".to_owned(), format!("{css_width:.2}px"));
+        layout_block_node(child.box_node_mut(), cb, flags, false, false, fonts);
+    }
+    let row_height = children
+        .iter()
+        .enumerate()
+        .map(|(index, child)| {
+            let node = child.box_node();
+            node.geometry.border_box.height
+                + plans[index].margin_top
+                + plans[index].margin_bottom
+        })
+        .fold(0.0, f64::max);
+    for (index, child) in children.iter_mut().enumerate() {
+        let plan = &plans[index];
+        let auto_height = matches!(
+            parse_length_value(&child.box_node().style.get_property("height")),
+            LengthValue::Auto
+        );
+        if auto_height {
+            let target = (row_height - plan.margin_top - plan.margin_bottom).max(0.0);
+            let css_height = if plan.border_box {
+                target
+            } else {
+                (target - plan.edges_vertical).max(0.0)
+            };
+            child
+                .box_node_mut()
+                .style
+                .values
+                .insert("height".to_owned(), format!("{css_height:.2}px"));
+            layout_block_node(child.box_node_mut(), cb, flags, false, false, fonts);
+        }
+    }
+    let mut cursor = 0.0;
+    for (index, child) in children.iter_mut().enumerate() {
+        let plan = &plans[index];
+        let used_width = child.box_node().geometry.border_box.width + plan.margins;
+        child.translate(
+            content_x + cursor + plan.margin_left,
+            content_y + plan.margin_top,
+        );
+        cursor += widths[index].max(used_width);
+    }
+    row_height
 }
 
 fn layout_block_children(

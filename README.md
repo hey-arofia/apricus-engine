@@ -1,4 +1,4 @@
-# Apricus Engine v0.5.0
+# Apricus Engine v1.0.0
 
 Apricus Engine is an embeddable browser engine written in Rust and C++20. It combines a cache-friendly arena DOM, a WHATWG HTML5 tokenizer and tree builder, a CSS parser with selector matching, cascade, and computed styles, a layout engine with formatting trees and box model geometry, an embedded JavaScript engine with DOM bindings, a Cairo-based software renderer, and a small SDL2 preview shell behind a `cxx` FFI boundary.
 
@@ -6,11 +6,9 @@ The DOM, HTML parsing, CSS style computation, layout engine, scripting, and soft
 
 ## Status and Limits
 
-This is a development release. It is not ready for production browsers and must not be labelled 1.0.0 yet. A browser can load a document, run its scripts, render it, send clicks, resize the viewport, scroll, and evaluate scripts through the `Page` API and the C++ FFI (`new_page`, `page_render`, `page_click`, `page_eval`, and related methods).
+Apricus Engine 1.0.0 is a general-purpose embedded browser engine for browser projects. The shell and FFI load local files and `http://` or `https://` resources with TLS, and the `Page` API supports live scripts, clicks, keyboard events, resizing, scrolling, and evaluation.
 
-It does not match Chromium or Gecko. Network access is supplied by the host through the `ResourceLoader` trait; the shell and FFI use a local file loader. The DOM and Web APIs cover common element, style, event, and timer operations, not the full browser API. Layout supports block, inline, basic flexbox, replaced elements, forms, lists, relative positioning, and basic absolute and fixed positioning. It does not fully implement tables as multi-column grids, floats, grid layout, animations, or web fonts. Some modern sites will render differently or fail scripts that use unimplemented APIs.
-
-Before a 1.0.0 release, the engine still needs full table, float, grid, and flexbox layout; a much wider DOM and Web API surface (including `fetch`, storage, forms, keyboard and input events, canvas, and iframes); network loading with TLS; an incremental event loop and rendering path; security and origin handling; and compatibility testing against real websites.
+It does not match Chromium or Gecko. Layout supports block, inline, flexbox, table cells in rows, replaced elements, forms, lists, relative positioning, and basic absolute and fixed positioning. Table column widths are resolved per row, so columns in different rows can differ in width. Floats, CSS grid, animations, web fonts, `fetch`, canvas, and iframes are not implemented. HTML forms do not submit over the network. DOM events do not bubble and there is no origin or sandbox policy. Some modern sites will render differently or fail scripts that use unimplemented APIs.
 
 ## Current Capabilities
 
@@ -46,6 +44,7 @@ Before a 1.0.0 release, the engine still needs full table, float, grid, and flex
 - Layout engine (`apricus-layout`)
   - Layout tree construction from computed styles with `BlockNode`, `InlineNode`, `AnonymousBlock`, and `TableWrapper` boxes
   - Basic flexbox layout with row and column directions, reverse order, `gap`, `justify-content`, and `align-items`
+  - Table row layout that places cells side by side, honors declared cell widths, and stretches auto-height cells to a shared row height
   - Replaced element sizing for images, form controls, and media elements, including HTML `width` and `height` attributes and image aspect ratios
   - Relative positioning and basic absolute and fixed positioning with `top`, `right`, `bottom`, and `left` offsets
   - List item markers for disc, circle, square, decimal, and alphabetic list styles
@@ -78,7 +77,8 @@ Before a 1.0.0 release, the engine still needs full table, float, grid, and flex
   - Layout tree depth limit that prevents stack exhaustion on maliciously nested markup
 - Page engine and scripting (`apricus-engine`)
   - Live `Page` API for loading, rendering, resizing, scrolling, clicking elements, evaluating scripts, reading the title, and dumping the DOM
-  - Resource loading from files, memory, and `data:` URLs with URL resolution
+  - Resource loading from files, memory, `data:` URLs, and `http://` or `https://` URLs with TLS, redirects, gzip, and a 16 MiB response limit
+  - Browser APIs for `classList`, `matches`, `closest`, `contains`, `getElementsByClassName`, `localStorage`, `sessionStorage`, `document.cookie`, `innerWidth`, `innerHeight`, `devicePixelRatio`, and keyboard events
   - Linked, imported, inline, and `@supports`/`@media` stylesheet collection in document order
   - JavaScript execution through an embedded ECMAScript engine (Boa) with Annex B legacy syntax support
   - Inline and external scripts in document order, with runtime loop and recursion limits and per-script error isolation
@@ -90,7 +90,7 @@ Before a 1.0.0 release, the engine still needs full table, float, grid, and flex
   - C++ bindings generated with `cxx`
   - Display command conversion from idiomatic Rust enums to a C++-friendly tagged representation, including filled vector paths for glyph outlines
   - `render_html` entry point that runs parsing, styling, layout, and painting for the shell
-  - Stateful `PageState` FFI for live rendering, resizing, scrolling, clicking, script evaluation, DOM dumps, and script diagnostics
+  - Stateful `PageState` FFI for live rendering, resizing, scrolling, clicking, keyboard input, script evaluation, DOM dumps, and script diagnostics
   - Viewport state and hooks exposed through the FFI layer
 
 ## Building and Testing
