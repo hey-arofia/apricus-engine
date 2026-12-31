@@ -223,6 +223,10 @@ int run_window(const WindowOptions& options) {
             break;
         }
 
+        if (page->page_poll()) {
+            document_dirty = true;
+        }
+
         if (document_dirty) {
             pixels = renderer->render(page->page_render());
             document_dirty = false;

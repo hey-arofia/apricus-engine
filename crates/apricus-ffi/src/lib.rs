@@ -126,6 +126,7 @@ mod ffi {
         fn page_resize(self: &mut PageState, width: u32, height: u32);
         fn page_scroll(self: &mut PageState, delta_x: f32, delta_y: f32);
         fn page_click(self: &mut PageState, x: f32, y: f32) -> bool;
+        fn page_poll(self: &mut PageState) -> bool;
         fn page_key(self: &mut PageState, key: &str) -> bool;
         fn page_eval(self: &mut PageState, script: &str) -> String;
         fn page_title(self: &PageState) -> String;
@@ -405,6 +406,10 @@ impl PageState {
 
     pub fn page_click(&mut self, x: f32, y: f32) -> bool {
         self.page.click(f64::from(x), f64::from(y))
+    }
+
+    pub fn page_poll(&mut self) -> bool {
+        self.page.poll()
     }
 
     pub fn page_key(&mut self, key: &str) -> bool {

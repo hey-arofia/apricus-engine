@@ -12,8 +12,18 @@ use std::sync::Arc;
 
 pub const MAX_RESOURCE_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavigationRequest {
+    pub url: String,
+    pub body: Option<String>,
+}
+
 pub trait ResourceLoader: Send + Sync {
     fn load(&self, url: &str) -> Option<Vec<u8>>;
+
+    fn submit(&self, url: &str, _body: Option<&str>) -> Option<Vec<u8>> {
+        self.load(url)
+    }
 }
 
 impl<F> ResourceLoader for F
@@ -42,6 +52,10 @@ pub struct NetworkLoader;
 
 impl ResourceLoader for NetworkLoader {
     fn load(&self, url: &str) -> Option<Vec<u8>> {
+        self.submit(url, None)
+    }
+
+    fn submit(&self, url: &str, body: Option<&str>) -> Option<Vec<u8>> {
         let trimmed = url.trim();
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             let config = ureq::Agent::config_builder()
@@ -49,7 +63,14 @@ impl ResourceLoader for NetworkLoader {
                 .max_redirects(10)
                 .build();
             let agent = ureq::Agent::new_with_config(config);
-            let mut response = agent.get(trimmed).call().ok()?;
+            let mut response = match body {
+                Some(body) => agent
+                    .post(trimmed)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .send(body)
+                    .ok()?,
+                None => agent.get(trimmed).call().ok()?,
+            };
             return response
                 .body_mut()
                 .with_config()
@@ -106,6 +127,8 @@ pub struct Page {
     viewport: ViewportSize,
     scroll_x: f64,
     scroll_y: f64,
+    loader: Arc<dyn ResourceLoader>,
+    base_url: Option<String>,
 }
 
 impl Page {
@@ -123,7 +146,45 @@ impl Page {
             viewport: options.viewport,
             scroll_x: options.scroll_x,
             scroll_y: options.scroll_y,
+            loader: Arc::clone(&options.loader),
+            base_url: options.base_url.map(str::to_owned),
         }
+    }
+
+    pub fn navigate(&mut self, url: &str, body: Option<&str>) -> bool {
+        let url = resolve_url(self.base_url.as_deref(), url);
+        let Some(bytes) = self.loader.submit(&url, body) else {
+            return false;
+        };
+        if bytes.len() > MAX_RESOURCE_BYTES {
+            return false;
+        }
+        let html = String::from_utf8_lossy(&bytes);
+        let html = html.strip_prefix('\u{feff}').unwrap_or(&html);
+        let document = apricus_html::parse_document(html, false);
+        let mut runtime = script::ScriptRuntime::new(
+            document,
+            Some(&url),
+            Arc::clone(&self.loader),
+            self.viewport,
+        );
+        runtime.run_document_scripts();
+        self.runtime = runtime;
+        self.base_url = Some(url);
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+        true
+    }
+
+    pub fn pending_navigation(&self) -> Option<NavigationRequest> {
+        self.runtime.pending_navigation()
+    }
+
+    pub fn follow_navigation(&mut self) -> bool {
+        let Some(request) = self.runtime.take_navigation() else {
+            return false;
+        };
+        self.navigate(&request.url, request.body.as_deref())
     }
 
     pub fn render(&self) -> DisplayList {
@@ -145,8 +206,11 @@ impl Page {
     }
 
     pub fn click(&mut self, x: f64, y: f64) -> bool {
-        self.runtime
-            .dispatch_event_at("click", x + self.scroll_x, y + self.scroll_y)
+        let handled = self
+            .runtime
+            .dispatch_event_at("click", x + self.scroll_x, y + self.scroll_y);
+        self.follow_navigation();
+        handled
     }
 
     pub fn key_press(&mut self, key: &str) -> bool {
@@ -154,11 +218,18 @@ impl Page {
     }
 
     pub fn eval(&mut self, code: &str) -> String {
-        self.runtime.eval_script(code)
+        let result = self.runtime.eval_script(code);
+        self.follow_navigation();
+        result
     }
 
     pub fn tick(&mut self) {
         self.runtime.tick();
+    }
+
+    pub fn poll(&mut self) -> bool {
+        self.runtime.tick();
+        self.follow_navigation()
     }
 
     pub fn title(&self) -> Option<String> {
@@ -359,6 +430,24 @@ pub fn fetch_bytes(loader: &dyn ResourceLoader, url: &str) -> Option<Vec<u8>> {
 pub fn fetch_text(loader: &dyn ResourceLoader, url: &str) -> Option<String> {
     let bytes = fetch_bytes(loader, url)?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
+    Some(text)
+}
+
+pub(crate) fn fetch_text_with_body(
+    loader: &dyn ResourceLoader,
+    url: &str,
+    body: Option<&str>,
+) -> Option<String> {
+    let bytes = if url.trim_start().starts_with("data:") {
+        decode_data_url(url)?
+    } else {
+        loader.submit(url, body)?
+    };
+    if bytes.len() > MAX_RESOURCE_BYTES {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
     Some(text)
 }
@@ -1021,6 +1110,115 @@ mod tests {
         assert!(console.iter().any(|line| line == "cookie a=1; b=2"), "{console:?}");
         assert!(console.iter().any(|line| line.starts_with("viewport 400 300")), "{console:?}");
         assert!(console.iter().any(|line| line == "key Enter"), "{console:?}");
+    }
+
+    fn page_options_with(loader: Arc<dyn ResourceLoader>) -> RenderOptions<'static> {
+        RenderOptions {
+            viewport: viewport(),
+            base_url: Some("https://site.test/index.html"),
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            loader,
+            fonts: None,
+        }
+    }
+
+    #[test]
+    fn events_bubble_and_inline_handlers_prevent_default() {
+        let html = r#"<!doctype html><html><body style="margin:0">
+          <div id="outer" style="width:200px;height:100px"><button id="inner" style="width:100px;height:40px">Go</button></div>
+          <a id="link" href="/next.html" onclick="console.log('inline ' + event.type); event.preventDefault();">Next</a>
+          <script>
+            document.getElementById('inner').addEventListener('click', function(e){ console.log('inner ' + e.target.id + ' ' + e.currentTarget.id + ' ' + e.bubbles); });
+            document.getElementById('outer').addEventListener('click', function(e){ console.log('outer ' + e.currentTarget.id); });
+          </script>
+        </body></html>"#;
+        let options = page_options_with(Arc::new(MemoryLoader::new()));
+        let mut page = Page::load(html, &options);
+        assert!(page.script_errors().is_empty(), "{:?}", page.script_errors());
+        assert!(page.click(10.0, 10.0));
+        let console = page.console();
+        assert!(
+            console.iter().any(|line| line == "inner inner inner true"),
+            "{console:?}"
+        );
+        assert!(
+            console.iter().any(|line| line == "outer outer"),
+            "{console:?}"
+        );
+        page.eval("document.getElementById('link').click()");
+        assert!(
+            page.console().iter().any(|line| line == "inline click"),
+            "{:?}",
+            page.console()
+        );
+        assert!(page.pending_navigation().is_none());
+    }
+
+    #[test]
+    fn fetch_and_xhr_read_resources() {
+        let loader = MemoryLoader::new().insert("https://site.test/data.json", r#"{"value":42}"#);
+        let html = r#"<!doctype html><html><body><script>
+          fetch('/data.json').then(function(r){ console.log('status ' + r.ok + ' ' + r.status + ' ' + r.url); return r.json(); }).then(function(d){ console.log('value ' + d.value); });
+          var xhr = new XMLHttpRequest(); xhr.open('GET', '/data.json'); xhr.send(); console.log('xhr ' + xhr.status + ' ' + xhr.responseText);
+          fetch('/missing.json').then(function(r){ console.log('missing ' + r.ok + ' ' + r.status); });
+        </script></body></html>"#;
+        let mut page = Page::load(html, &page_options_with(Arc::new(loader)));
+        assert!(page.script_errors().is_empty(), "{:?}", page.script_errors());
+        let console = page.console();
+        assert!(
+            console
+                .iter()
+                .any(|line| line == "status true 200 https://site.test/data.json"),
+            "{console:?}"
+        );
+        assert!(console.iter().any(|line| line == "value 42"), "{console:?}");
+        assert!(
+            console
+                .iter()
+                .any(|line| line == "xhr 200 {\"value\":42}"),
+            "{console:?}"
+        );
+        assert!(
+            console.iter().any(|line| line == "missing false 0"),
+            "{console:?}"
+        );
+    }
+
+    #[test]
+    fn links_and_forms_navigate_pages() {
+        let loader: Arc<dyn ResourceLoader> = Arc::new(
+            MemoryLoader::new()
+                .insert(
+                    "https://site.test/next.html",
+                    "<!doctype html><title>Next Page</title><body><p>hello next</p></body>",
+                )
+                .insert(
+                    "https://site.test/search?q=hello+world&lang=en",
+                    "<!doctype html><title>Results</title><body>results page</body>",
+                )
+                .insert(
+                    "https://site.test/post",
+                    "<!doctype html><title>Posted</title><body>posted page</body>",
+                ),
+        );
+        let html = r#"<!doctype html><html><body style="margin:0">
+          <a id="go" href="/next.html" style="display:block;width:100px;height:20px">Next</a>
+          <form action="/search" method="get"><input name="q" value="hello world"><select name="lang"><option value="en">EN</option><option value="fr">FR</option></select><button id="submit" type="submit">Search</button></form>
+          <form action="/post" method="post"><input name="a" value="1"><input type="submit" id="ps"></form>
+        </body></html>"#;
+        let options = page_options_with(Arc::clone(&loader));
+        let mut page = Page::load(html, &options);
+        page.eval("document.getElementById('go').click()");
+        assert_eq!(page.title().as_deref(), Some("Next Page"));
+        assert!(page.dump_dom().contains("hello next"));
+        let mut page = Page::load(html, &options);
+        page.eval("document.getElementById('submit').click()");
+
+        assert_eq!(page.title().as_deref(), Some("Results"));
+        let mut page = Page::load(html, &options);
+        page.eval("document.getElementById('ps').click()");
+        assert_eq!(page.title().as_deref(), Some("Posted"));
     }
 
     #[test]

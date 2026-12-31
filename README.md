@@ -6,9 +6,9 @@ The DOM, HTML parsing, CSS style computation, layout engine, scripting, and soft
 
 ## Status and Limits
 
-Apricus Engine 1.1.0 is a general-purpose embedded browser engine for browser projects. The shell and FFI load local files and `http://` or `https://` resources with TLS, and the `Page` API supports live scripts, clicks, keyboard events, resizing, scrolling, and evaluation.
+Apricus Engine 1.1.0 is a general-purpose embedded browser engine for browser projects. The shell and FFI load local files and `http://` or `https://` resources with TLS, and the `Page` API supports live scripts, clicks, keyboard events, resizing, scrolling, and evaluation. Links and HTML forms navigate between pages, including GET query strings and POST form bodies.
 
-It does not match Chromium or Gecko. Layout supports block, inline, flexbox, table cells in rows, replaced elements, forms, lists, relative positioning, and basic absolute and fixed positioning. Table column widths are resolved per row, so columns in different rows can differ in width. Floats, CSS grid, animations, web fonts, `fetch`, canvas, and iframes are not implemented. HTML forms do not submit over the network. DOM events do not bubble and there is no origin or sandbox policy. Some modern sites will render differently or fail scripts that use unimplemented APIs.
+It does not match Chromium or Gecko. Layout supports block, inline, flexbox, table cells in rows, replaced elements, forms, lists, relative positioning, and basic absolute and fixed positioning. Table column widths are resolved per row, so columns in different rows can differ in width. Floats, CSS grid, animations, web fonts, canvas, iframes, and non-blocking networking are not implemented. DNS, cookies across pages, same-origin policy, and sandboxing are missing. Some modern sites will render differently or fail scripts that use unimplemented APIs.
 
 ## Current Capabilities
 
@@ -79,6 +79,9 @@ It does not match Chromium or Gecko. Layout supports block, inline, flexbox, tab
   - Live `Page` API for loading, rendering, resizing, scrolling, clicking elements, evaluating scripts, reading the title, and dumping the DOM
   - Resource loading from files, memory, `data:` URLs, and `http://` or `https://` URLs with TLS, redirects, gzip, and a 16 MiB response limit
   - Browser APIs for `classList`, `matches`, `closest`, `contains`, `getElementsByClassName`, `localStorage`, `sessionStorage`, `document.cookie`, `innerWidth`, `innerHeight`, `devicePixelRatio`, and keyboard events
+  - DOM events that bubble from the target through ancestors to `window`, with `preventDefault`, `stopPropagation`, `defaultPrevented`, `addEventListener`, and inline `on*` handler attributes
+  - Synchronous `fetch` and `XMLHttpRequest` backed by the page resource loader, plus a minimal `navigator` object
+  - Link activation and form submission: GET forms append an encoded query string, POST forms send an encoded body, and the page navigates to the result
   - Linked, imported, inline, and `@supports`/`@media` stylesheet collection in document order
   - JavaScript execution through an embedded ECMAScript engine (Boa) with Annex B legacy syntax support
   - Inline and external scripts in document order, with runtime loop and recursion limits and per-script error isolation

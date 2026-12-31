@@ -1,4 +1,4 @@
-use crate::{fetch_text, resolve_url, ResourceLoader};
+use crate::{fetch_text, fetch_text_with_body, resolve_url, NavigationRequest, ResourceLoader};
 use apricus_css::parser::parse_inline_style;
 use apricus_css::selector::SelectorList;
 use apricus_css::style::ComputedStyleMap;
@@ -49,6 +49,9 @@ struct Host {
     cookie: Rc<RefCell<String>>,
     local_storage: Rc<RefCell<HashMap<String, String>>>,
     session_storage: Rc<RefCell<HashMap<String, String>>>,
+    navigation: Rc<RefCell<Option<NavigationRequest>>>,
+    stop_propagation: Rc<Cell<bool>>,
+    event_prevented: Rc<Cell<bool>>,
 }
 
 impl Host {
@@ -157,6 +160,9 @@ impl ScriptRuntime {
             cookie: Rc::new(RefCell::new(String::new())),
             local_storage: Rc::new(RefCell::new(HashMap::new())),
             session_storage: Rc::new(RefCell::new(HashMap::new())),
+            navigation: Rc::new(RefCell::new(None)),
+            stop_propagation: Rc::new(Cell::new(false)),
+            event_prevented: Rc::new(Cell::new(false)),
         };
 
         let mut context = Context::default();
@@ -193,6 +199,15 @@ impl ScriptRuntime {
         }
         run_load_events(context, host, errors);
         run_timers(context, host, errors);
+        drain_jobs(context, errors);
+    }
+
+    pub fn pending_navigation(&self) -> Option<NavigationRequest> {
+        self.host.navigation.borrow().clone()
+    }
+
+    pub fn take_navigation(&mut self) -> Option<NavigationRequest> {
+        self.host.navigation.borrow_mut().take()
     }
 
     pub fn outcome(&self) -> ScriptOutcome {
@@ -257,8 +272,13 @@ impl ScriptRuntime {
             return false;
         };
         let result = dispatch_event_for(target.raw(), event_type, &mut self.context);
-        if let Err(error) = result {
-            self.errors.push(format_js_error(&error));
+        match result {
+            Ok(prevented) => {
+                if event_type.eq_ignore_ascii_case("click") && !prevented {
+                    run_default_action(target.raw(), &self.host, &mut self.context);
+                }
+            }
+            Err(error) => self.errors.push(format_js_error(&error)),
         }
         self.tick();
         true
@@ -307,6 +327,7 @@ impl ScriptRuntime {
             }
         };
         run_timers(context, host, errors);
+        drain_jobs(context, errors);
         result
     }
 
@@ -318,6 +339,7 @@ impl ScriptRuntime {
             ..
         } = self;
         run_timers(context, host, errors);
+        drain_jobs(context, errors);
     }
 
     pub fn into_document(self) -> Document {
@@ -480,6 +502,24 @@ fn install_globals(context: &mut Context, host: &Host) -> JsResult<()> {
         1,
         NativeFunction::from_fn_ptr(get_computed_style),
     )?;
+    context.register_global_callable(
+        js_string!("__apricusFetch"),
+        1,
+        NativeFunction::from_fn_ptr(internal_fetch),
+    )?;
+    context.register_global_callable(
+        js_string!("__apricusResolve"),
+        1,
+        NativeFunction::from_fn_ptr(internal_resolve),
+    )?;
+    context.register_global_callable(
+        js_string!("__apricusNavigate"),
+        1,
+        NativeFunction::from_fn_ptr(internal_navigate),
+    )?;
+    if let Err(error) = context.eval(Source::from_bytes(BROWSER_PRELUDE)) {
+        return Err(error);
+    }
 
     let location = ObjectInitializer::new(context)
         .property(
@@ -599,7 +639,140 @@ fn build_document_object(context: &mut Context) -> JsResult<JsObject> {
         None,
         context,
     )?;
+    define_accessor(&object, "URL", document_url_get, None, context)?;
+    define_accessor(&object, "location", document_location_get, None, context)?;
     Ok(object)
+}
+
+const BROWSER_PRELUDE: &str = r#"
+(function () {
+  function responseFor(url, text, ok) {
+    return {
+      ok: ok,
+      status: ok ? 200 : 0,
+      statusText: ok ? 'OK' : '',
+      url: url,
+      headers: { get: function () { return null; } },
+      text: function () { return Promise.resolve(ok ? text : ''); },
+      json: function () {
+        return new Promise(function (resolve, reject) {
+          if (!ok) { reject(new Error('Failed to fetch')); return; }
+          try { resolve(JSON.parse(text)); } catch (error) { reject(error); }
+        });
+      }
+    };
+  }
+  window.fetch = function (input) {
+    var raw = (input && typeof input === 'object' && input.url) ? input.url : input;
+    var url = __apricusResolve(String(raw));
+    return new Promise(function (resolve) {
+      var text = __apricusFetch(url);
+      resolve(responseFor(url, text, text !== null && text !== undefined));
+    });
+  };
+  window.XMLHttpRequest = function () {
+    var xhr = this;
+    this.readyState = 0;
+    this.status = 0;
+    this.statusText = '';
+    this.responseText = '';
+    this.response = '';
+    this._url = '';
+    this.open = function (method, url) { xhr._url = __apricusResolve(String(url)); xhr.readyState = 1; };
+    this.setRequestHeader = function () {};
+    this.getResponseHeader = function () { return null; };
+    this.abort = function () {};
+    this.send = function () {
+      var text = __apricusFetch(xhr._url);
+      var ok = text !== null && text !== undefined;
+      xhr.status = ok ? 200 : 0;
+      xhr.statusText = ok ? 'OK' : '';
+      xhr.responseText = ok ? text : '';
+      xhr.response = xhr.responseText;
+      xhr.readyState = 4;
+      if (typeof xhr.onreadystatechange === 'function') { xhr.onreadystatechange(); }
+      if (typeof xhr.onload === 'function') { xhr.onload(); }
+      if (!ok && typeof xhr.onerror === 'function') { xhr.onerror(); }
+    };
+  };
+  window.navigator = {
+    userAgent: 'Mozilla/5.0 (compatible; ApricusEngine/1.1)',
+    language: 'en-US',
+    languages: ['en-US'],
+    platform: 'Apricus',
+    onLine: true
+  };
+  window.Node = { ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9 };
+})();
+"#;
+
+fn internal_fetch(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(url) = arg_string(args, 0, context) else {
+        return Ok(JsValue::null());
+    };
+    let resolved = resolve_url(host.base_url.as_deref(), &url);
+    match fetch_text_with_body(host.loader.as_ref(), &resolved, None) {
+        Some(text) => Ok(JsValue::from(JsString::from(text))),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn internal_resolve(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(url) = arg_string(args, 0, context) else {
+        return Ok(JsValue::from(JsString::from("")));
+    };
+    let base = Host::from_context(context).and_then(|host| host.base_url.clone());
+    let resolved = resolve_url(base.as_deref(), &url);
+    Ok(JsValue::from(JsString::from(resolved)))
+}
+
+fn internal_navigate(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(url) = arg_string(args, 0, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let resolved = resolve_url(host.base_url.as_deref(), &url);
+    *host.navigation.borrow_mut() = Some(NavigationRequest {
+        url: resolved,
+        body: None,
+    });
+    Ok(JsValue::undefined())
+}
+
+fn document_url_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let url = Host::from_context(context)
+        .and_then(|host| host.base_url.clone())
+        .unwrap_or_else(|| "about:blank".to_owned());
+    Ok(JsValue::from(JsString::from(url)))
+}
+
+fn document_location_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(context.global_object().get(js_string!("location"), context)?)
 }
 
 fn set_node_marker(object: &JsObject, raw: u32, context: &mut Context) -> JsResult<()> {
@@ -1286,11 +1459,25 @@ fn element_add_event_listener(
     Ok(JsValue::undefined())
 }
 
-fn dispatch_event_for(
-    key: u32,
-    event_type: &str,
-    context: &mut Context,
-) -> JsResult<JsValue> {
+fn event_path(key: u32, host: &Host) -> Vec<u32> {
+    if key == WINDOW_LISTENER_KEY {
+        return vec![WINDOW_LISTENER_KEY];
+    }
+    let document = host.document.borrow();
+    let mut path = Vec::new();
+    let mut current = Some(NodeId(key));
+    while let Some(node) = current {
+        if !document.contains(node) {
+            break;
+        }
+        path.push(node.raw());
+        current = document.parent(node);
+    }
+    path.push(WINDOW_LISTENER_KEY);
+    path
+}
+
+fn dispatch_event_for(key: u32, event_type: &str, context: &mut Context) -> JsResult<bool> {
     dispatch_event_with_key(key, event_type, None, context)
 }
 
@@ -1299,17 +1486,15 @@ fn dispatch_event_with_key(
     event_type: &str,
     key_name: Option<&str>,
     context: &mut Context,
-) -> JsResult<JsValue> {
+) -> JsResult<bool> {
     let Some(host) = Host::from_context(context) else {
-        return Ok(JsValue::from(false));
+        return Ok(false);
     };
-    let listeners = host
-        .listeners
-        .borrow()
-        .get(&(key, event_type.to_ascii_lowercase()))
-        .cloned()
-        .unwrap_or_default();
-    let target = if key == WINDOW_LISTENER_KEY {
+    host.stop_propagation.set(false);
+    host.event_prevented.set(false);
+    let path = event_path(key, &host);
+    let event_type_lower = event_type.to_ascii_lowercase();
+    let target: JsValue = if key == WINDOW_LISTENER_KEY {
         context.global_object().into()
     } else {
         wrap_node(NodeId(key), context)
@@ -1323,13 +1508,14 @@ fn dispatch_event_with_key(
         )
         .property(js_string!("target"), target.clone(), JsAttribute::all())
         .property(js_string!("currentTarget"), target.clone(), JsAttribute::all())
+        .property(js_string!("bubbles"), JsValue::from(true), JsAttribute::all())
         .function(
-            NativeFunction::from_fn_ptr(noop_function),
+            NativeFunction::from_fn_ptr(event_prevent_default),
             js_string!("preventDefault"),
             0,
         )
         .function(
-            NativeFunction::from_fn_ptr(noop_function),
+            NativeFunction::from_fn_ptr(event_stop_propagation),
             js_string!("stopPropagation"),
             0,
         );
@@ -1341,10 +1527,303 @@ fn dispatch_event_with_key(
         );
     }
     let event = builder.build();
-    for listener in listeners {
-        let _ = listener.call(&target, &[event.clone().into()], context);
+    define_accessor(
+        &event,
+        "defaultPrevented",
+        event_default_prevented_get,
+        None,
+        context,
+    )?;
+    let event_value: JsValue = event.into();
+    let inline_name = format!("on{event_type_lower}");
+    for node_key in path {
+        if host.stop_propagation.get() {
+            break;
+        }
+        let current: JsValue = if node_key == WINDOW_LISTENER_KEY {
+            context.global_object().into()
+        } else {
+            wrap_node(NodeId(node_key), context)
+        };
+        if let Some(object) = event_value.as_object() {
+            let _ = object.set(js_string!("currentTarget"), current.clone(), false, context);
+        }
+        let listeners = host
+            .listeners
+            .borrow()
+            .get(&(node_key, event_type_lower.clone()))
+            .cloned()
+            .unwrap_or_default();
+        for listener in listeners {
+            let _ = listener.call(&current, &[event_value.clone()], context);
+            if host.stop_propagation.get() {
+                break;
+            }
+        }
+        if host.stop_propagation.get() {
+            break;
+        }
+        let property_handler = current
+            .as_object()
+            .and_then(|object| object.get(js_string!(inline_name.as_str()), context).ok())
+            .and_then(|value| value.as_object());
+        if let Some(handler) = property_handler {
+            let _ = handler.call(&current, &[event_value.clone()], context);
+        } else if node_key != WINDOW_LISTENER_KEY {
+            if let Some(code) = attr_of(node_key, &inline_name, &host) {
+                let source = format!("(function(event){{{code}\n}})");
+                if let Ok(value) = context.eval(Source::from_bytes(&source)) {
+                    if let Some(handler) = value.as_object() {
+                        let _ = handler.call(&current, &[event_value.clone()], context);
+                    }
+                }
+            }
+        }
     }
-    Ok(JsValue::from(true))
+    Ok(host.event_prevented.get())
+}
+
+fn event_prevent_default(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if let Some(host) = Host::from_context(context) {
+        host.event_prevented.set(true);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn event_stop_propagation(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if let Some(host) = Host::from_context(context) {
+        host.stop_propagation.set(true);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn event_default_prevented_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from(
+        Host::from_context(context).is_some_and(|host| host.event_prevented.get()),
+    ))
+}
+
+fn find_ancestor(document: &Document, node: NodeId, tag: &str) -> Option<NodeId> {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if document
+            .element(id)
+            .is_some_and(|element| document.resolve(element.name).eq_ignore_ascii_case(tag))
+        {
+            return Some(id);
+        }
+        current = document.parent(id);
+    }
+    None
+}
+
+fn select_value(document: &Document, select: NodeId) -> String {
+    let mut first: Option<String> = None;
+    for node in document.descendants(select) {
+        let Some(element) = document.element(node) else {
+            continue;
+        };
+        if !document.resolve(element.name).eq_ignore_ascii_case("option") {
+            continue;
+        }
+        let value = document
+            .attribute(node, "value")
+            .map(str::to_owned)
+            .unwrap_or_else(|| text_content_of(node, document));
+        if document.attribute(node, "selected").is_some() {
+            return value;
+        }
+        if first.is_none() {
+            first = Some(value);
+        }
+    }
+    first.unwrap_or_default()
+}
+
+fn form_encode_pair(pairs: &mut String, name: &str, value: &str) {
+    if !pairs.is_empty() {
+        pairs.push('&');
+    }
+    for byte in name.bytes().chain(std::iter::once(b'=')).chain(value.bytes()) {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'*'
+            | b'=' => pairs.push(byte as char),
+            b' ' => pairs.push('+'),
+            _ => pairs.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+}
+
+fn build_form_submission(
+    document: &Document,
+    form: NodeId,
+    submitter: Option<u32>,
+    base_url: Option<&str>,
+) -> Option<NavigationRequest> {
+    let method = document
+        .attribute(form, "method")
+        .unwrap_or("get")
+        .trim()
+        .to_ascii_lowercase();
+    let action = document.attribute(form, "action").unwrap_or("").trim().to_owned();
+    let action = if action.is_empty() {
+        base_url.unwrap_or("").to_owned()
+    } else {
+        resolve_url(base_url, &action)
+    };
+    let mut pairs = String::new();
+    for id in document.descendants(form) {
+        let Some(element) = document.element(id) else {
+            continue;
+        };
+        if element.namespace != Namespace::Html {
+            continue;
+        }
+        let tag = document.resolve(element.name).to_ascii_lowercase();
+        if !matches!(tag.as_str(), "input" | "select" | "textarea" | "button") {
+            continue;
+        }
+        if document.attribute(id, "disabled").is_some() {
+            continue;
+        }
+        let name = document.attribute(id, "name").unwrap_or("").to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let kind = document
+            .attribute(id, "type")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let value = match tag.as_str() {
+            "input" => match kind.as_str() {
+                "submit" | "image" | "button" | "reset" => {
+                    if submitter != Some(id.raw()) {
+                        continue;
+                    }
+                    document.attribute(id, "value").unwrap_or("").to_owned()
+                }
+                "checkbox" | "radio" => {
+                    if document.attribute(id, "checked").is_none() {
+                        continue;
+                    }
+                    document.attribute(id, "value").unwrap_or("on").to_owned()
+                }
+                "file" => continue,
+                _ => document.attribute(id, "value").unwrap_or("").to_owned(),
+            },
+            "textarea" => text_content_of(id, document),
+            "select" => select_value(document, id),
+            "button" => {
+                if submitter != Some(id.raw()) {
+                    continue;
+                }
+                document.attribute(id, "value").unwrap_or("").to_owned()
+            }
+            _ => continue,
+        };
+        form_encode_pair(&mut pairs, &name, &value);
+    }
+    if method == "post" {
+        return Some(NavigationRequest {
+            url: action,
+            body: Some(pairs),
+        });
+    }
+    let mut url = action;
+    if let Some(index) = url.find('#') {
+        url.truncate(index);
+    }
+    if !pairs.is_empty() {
+        if url.contains('?') {
+            url.push('&');
+        } else {
+            url.push('?');
+        }
+        url.push_str(&pairs);
+    }
+    Some(NavigationRequest { url, body: None })
+}
+
+fn run_default_action(raw: u32, host: &Host, _context: &mut Context) {
+    let request = {
+        let document = host.document.borrow();
+        let node = NodeId(raw);
+        if !document.contains(node) {
+            return;
+        }
+        let mut current = Some(node);
+        let mut result = None;
+        while let Some(id) = current {
+            if let Some(element) = document.element(id) {
+                if element.namespace == Namespace::Html {
+                    let name = document.resolve(element.name).to_ascii_lowercase();
+                    match name.as_str() {
+                        "a" | "area" => {
+                            if let Some(href) = document.attribute(id, "href") {
+                                let href = href.trim();
+                                if !href.is_empty()
+                                    && !href.starts_with('#')
+                                    && !href.to_ascii_lowercase().starts_with("javascript:")
+                                {
+                                    result = Some(NavigationRequest {
+                                        url: resolve_url(host.base_url.as_deref(), href),
+                                        body: None,
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                        "input" | "button" => {
+                            let kind = document
+                                .attribute(id, "type")
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            let is_submit = (name == "button"
+                                && (kind.is_empty() || kind == "submit"))
+                                || (name == "input" && (kind == "submit" || kind == "image"));
+                            if is_submit {
+                                if let Some(form) = find_ancestor(&document, id, "form") {
+                                    result = build_form_submission(
+                                        &document,
+                                        form,
+                                        Some(id.raw()),
+                                        host.base_url.as_deref(),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            current = document.parent(id);
+        }
+        result
+    };
+    if let Some(request) = request {
+        *host.navigation.borrow_mut() = Some(request);
+    }
 }
 
 fn dispatch_event(
@@ -1361,13 +1840,17 @@ fn dispatch_event(
         .map(|text| text.to_std_string_escaped())
         .or_else(|| arg_string(args, 0, context))
         .unwrap_or_else(|| "event".to_owned());
-    dispatch_event_for(key, &event_type, context)
+    Ok(JsValue::from(dispatch_event_for(key, &event_type, context)?))
 }
 
 fn element_click(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let key = node_raw_from_this(this, context).unwrap_or(WINDOW_LISTENER_KEY);
-    let clicked = dispatch_event_for(key, "click", context)?;
-    let _ = clicked;
+    let prevented = dispatch_event_for(key, "click", context)?;
+    if !prevented {
+        if let Some(host) = Host::from_context(context) {
+            run_default_action(key, &host, context);
+        }
+    }
     Ok(JsValue::undefined())
 }
 
@@ -1406,6 +1889,12 @@ fn run_timers(context: &mut Context, host: &Host, errors: &mut Vec<String>) {
         if let Err(error) = callback.call(&JsValue::undefined(), &[], context) {
             errors.push(format_js_error(&error));
         }
+    }
+}
+
+fn drain_jobs(context: &mut Context, errors: &mut Vec<String>) {
+    if let Err(error) = context.run_jobs() {
+        errors.push(format_js_error(&error));
     }
 }
 
