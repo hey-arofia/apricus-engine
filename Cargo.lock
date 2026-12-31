@@ -37,11 +37,11 @@ checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
 name = "apricus-core"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "apricus-css"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "apricus-dom",
  "apricus-html",
@@ -51,11 +51,11 @@ dependencies = [
 
 [[package]]
 name = "apricus-dom"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "apricus-engine"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "apricus-core",
  "apricus-css",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "apricus-ffi"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "apricus-core",
  "apricus-css",
@@ -84,14 +84,14 @@ dependencies = [
 
 [[package]]
 name = "apricus-html"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "apricus-dom",
 ]
 
 [[package]]
 name = "apricus-layout"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "apricus-core",
  "apricus-css",
