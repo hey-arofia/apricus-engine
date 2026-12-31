@@ -126,6 +126,7 @@ mod ffi {
         fn page_resize(self: &mut PageState, width: u32, height: u32);
         fn page_scroll(self: &mut PageState, delta_x: f32, delta_y: f32);
         fn page_click(self: &mut PageState, x: f32, y: f32) -> bool;
+        fn page_key(self: &mut PageState, key: &str) -> bool;
         fn page_eval(self: &mut PageState, script: &str) -> String;
         fn page_title(self: &PageState) -> String;
         fn page_describe(self: &PageState) -> String;
@@ -329,7 +330,7 @@ pub fn render_document(
         0.0
     };
     let loader: std::sync::Arc<dyn apricus_engine::ResourceLoader> =
-        std::sync::Arc::new(apricus_engine::FileLoader);
+        std::sync::Arc::new(apricus_engine::NetworkLoader);
     let options = apricus_engine::RenderOptions {
         viewport,
         base_url: if base_url.trim().is_empty() {
@@ -361,7 +362,7 @@ fn page_options<'a>(
     height: u32,
 ) -> apricus_engine::RenderOptions<'a> {
     let loader: std::sync::Arc<dyn apricus_engine::ResourceLoader> =
-        std::sync::Arc::new(apricus_engine::FileLoader);
+        std::sync::Arc::new(apricus_engine::NetworkLoader);
     apricus_engine::RenderOptions {
         viewport: ViewportSize {
             width: f64::from(width.max(1)),
@@ -404,6 +405,10 @@ impl PageState {
 
     pub fn page_click(&mut self, x: f32, y: f32) -> bool {
         self.page.click(f64::from(x), f64::from(y))
+    }
+
+    pub fn page_key(&mut self, key: &str) -> bool {
+        self.page.key_press(key)
     }
 
     pub fn page_eval(&mut self, script: &str) -> String {

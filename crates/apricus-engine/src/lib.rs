@@ -38,6 +38,29 @@ impl ResourceLoader for FileLoader {
     }
 }
 
+pub struct NetworkLoader;
+
+impl ResourceLoader for NetworkLoader {
+    fn load(&self, url: &str) -> Option<Vec<u8>> {
+        let trimmed = url.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let config = ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(20)))
+                .max_redirects(10)
+                .build();
+            let agent = ureq::Agent::new_with_config(config);
+            let mut response = agent.get(trimmed).call().ok()?;
+            return response
+                .body_mut()
+                .with_config()
+                .limit(MAX_RESOURCE_BYTES as u64)
+                .read_to_vec()
+                .ok();
+        }
+        FileLoader.load(trimmed)
+    }
+}
+
 #[derive(Default)]
 pub struct MemoryLoader {
     resources: HashMap<String, Vec<u8>>,
@@ -124,6 +147,10 @@ impl Page {
     pub fn click(&mut self, x: f64, y: f64) -> bool {
         self.runtime
             .dispatch_event_at("click", x + self.scroll_x, y + self.scroll_y)
+    }
+
+    pub fn key_press(&mut self, key: &str) -> bool {
+        self.runtime.key_press(key)
     }
 
     pub fn eval(&mut self, code: &str) -> String {
@@ -949,6 +976,51 @@ mod tests {
         assert_eq!(c.geometry.border_box.width, 100.0);
         assert_eq!(d.geometry.border_box.y, 75.0);
         assert_eq!(d.geometry.border_box.width, 100.0);
+    }
+
+    #[test]
+    fn browser_apis_cover_class_list_selectors_storage_cookies_and_keys() {
+        let html = r#"<!doctype html><html><body>
+            <button id="b" class="one two">Go</button>
+            <div id="list" class="outer"><span class="item">A</span><div id="inner"><span id="deep">D</span></div></div>
+            <script>
+                var b = document.getElementById('b');
+                b.classList.add('three');
+                b.classList.remove('one');
+                console.log('toggle', b.classList.toggle('x'), b.classList.contains('x'), b.className);
+                var list = document.getElementById('list');
+                console.log('selectors', list.matches('.outer'), list.querySelector('.item').closest('.outer') === list, list.contains(document.getElementById('deep')), list.getElementsByClassName('item').length);
+                localStorage.setItem('key', 'value');
+                sessionStorage.setItem('s', '1');
+                console.log('storage', localStorage.getItem('key'), localStorage.length, sessionStorage.getItem('s'), localStorage.getItem('none'));
+                document.cookie = 'a=1; path=/';
+                document.cookie = 'b=2';
+                console.log('cookie', document.cookie);
+                console.log('viewport', innerWidth, innerHeight, window.devicePixelRatio);
+            </script>
+        </body></html>"#;
+        let mut page = Page::load(
+            html,
+            &RenderOptions {
+                viewport: viewport(),
+                base_url: None,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                loader: Arc::new(MemoryLoader::new()),
+                fonts: None,
+            },
+        );
+        page.eval("document.body.addEventListener('keydown', function(e) { console.log('key ' + e.key); });");
+        page.key_press("Enter");
+        let errors = page.script_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        let console = page.console();
+        assert!(console.iter().any(|line| line == "toggle true true two three x"), "{console:?}");
+        assert!(console.iter().any(|line| line == "selectors true true true 1"), "{console:?}");
+        assert!(console.iter().any(|line| line == "storage value 1 1 null"), "{console:?}");
+        assert!(console.iter().any(|line| line == "cookie a=1; b=2"), "{console:?}");
+        assert!(console.iter().any(|line| line.starts_with("viewport 400 300")), "{console:?}");
+        assert!(console.iter().any(|line| line == "key Enter"), "{console:?}");
     }
 
     #[test]

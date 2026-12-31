@@ -46,6 +46,9 @@ struct Host {
     timers: Rc<RefCell<Vec<JsObject>>>,
     onload: Rc<RefCell<Vec<JsObject>>>,
     console: Rc<RefCell<Vec<String>>>,
+    cookie: Rc<RefCell<String>>,
+    local_storage: Rc<RefCell<HashMap<String, String>>>,
+    session_storage: Rc<RefCell<HashMap<String, String>>>,
 }
 
 impl Host {
@@ -151,6 +154,9 @@ impl ScriptRuntime {
             timers: Rc::new(RefCell::new(Vec::new())),
             onload: Rc::new(RefCell::new(Vec::new())),
             console: Rc::new(RefCell::new(Vec::new())),
+            cookie: Rc::new(RefCell::new(String::new())),
+            local_storage: Rc::new(RefCell::new(HashMap::new())),
+            session_storage: Rc::new(RefCell::new(HashMap::new())),
         };
 
         let mut context = Context::default();
@@ -253,6 +259,30 @@ impl ScriptRuntime {
         let result = dispatch_event_for(target.raw(), event_type, &mut self.context);
         if let Err(error) = result {
             self.errors.push(format_js_error(&error));
+        }
+        self.tick();
+        true
+    }
+
+    pub fn key_press(&mut self, key: &str) -> bool {
+        let target = {
+            let document = self.document.borrow();
+            let root = document.root();
+            document
+                .descendants(root)
+                .find(|node| {
+                    document.element(*node).is_some_and(|element| {
+                        document.resolve(element.name).eq_ignore_ascii_case("body")
+                    })
+                })
+                .unwrap_or(root)
+        };
+        for event_type in ["keydown", "keyup"] {
+            if let Err(error) =
+                dispatch_event_with_key(target.raw(), event_type, Some(key), &mut self.context)
+            {
+                self.errors.push(format_js_error(&error));
+            }
         }
         self.tick();
         true
@@ -377,6 +407,14 @@ fn install_globals(context: &mut Context, host: &Host) -> JsResult<()> {
 
     let document_object = build_document_object(context)?;
     window.set(js_string!("document"), document_object, false, context)?;
+
+    let local_storage = build_storage_object(context, "local")?;
+    let session_storage = build_storage_object(context, "session")?;
+    window.set(js_string!("localStorage"), local_storage, false, context)?;
+    window.set(js_string!("sessionStorage"), session_storage, false, context)?;
+    define_accessor(&window, "innerWidth", window_inner_width_get, None, context)?;
+    define_accessor(&window, "innerHeight", window_inner_height_get, None, context)?;
+    define_accessor(&window, "devicePixelRatio", window_dpr_get, None, context)?;
 
     let console = ObjectInitializer::new(context)
         .function(NativeFunction::from_fn_ptr(console_log), js_string!("log"), 1)
@@ -552,6 +590,7 @@ fn build_document_object(context: &mut Context) -> JsResult<JsObject> {
     define_accessor(&object, "head", document_head_get, None, context)?;
     define_accessor(&object, "body", document_body_get, Some(document_body_set), context)?;
     define_accessor(&object, "title", document_title_get, Some(document_title_set), context)?;
+    define_accessor(&object, "cookie", document_cookie_get, Some(document_cookie_set), context)?;
     define_accessor(&object, "readyState", document_ready_state_get, None, context)?;
     define_accessor(
         &object,
@@ -717,6 +756,26 @@ fn build_node_object(node: NodeId, context: &mut Context) -> JsResult<JsObject> 
         .function(
             NativeFunction::from_fn_ptr(element_query_selector_all),
             js_string!("querySelectorAll"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_get_elements_by_class_name),
+            js_string!("getElementsByClassName"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_matches),
+            js_string!("matches"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_closest),
+            js_string!("closest"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_contains),
+            js_string!("contains"),
             1,
         )
         .function(
@@ -1232,6 +1291,15 @@ fn dispatch_event_for(
     event_type: &str,
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    dispatch_event_with_key(key, event_type, None, context)
+}
+
+fn dispatch_event_with_key(
+    key: u32,
+    event_type: &str,
+    key_name: Option<&str>,
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let Some(host) = Host::from_context(context) else {
         return Ok(JsValue::from(false));
     };
@@ -1246,7 +1314,8 @@ fn dispatch_event_for(
     } else {
         wrap_node(NodeId(key), context)
     };
-    let event = ObjectInitializer::new(context)
+    let mut builder = ObjectInitializer::new(context);
+    builder
         .property(
             js_string!("type"),
             JsString::from(event_type),
@@ -1263,8 +1332,15 @@ fn dispatch_event_for(
             NativeFunction::from_fn_ptr(noop_function),
             js_string!("stopPropagation"),
             0,
-        )
-        .build();
+        );
+    if let Some(key_name) = key_name {
+        builder.property(
+            js_string!("key"),
+            JsString::from(key_name),
+            JsAttribute::all(),
+        );
+    }
+    let event = builder.build();
     for listener in listeners {
         let _ = listener.call(&target, &[event.clone().into()], context);
     }
@@ -2345,15 +2421,580 @@ fn class_list_get(
     _args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let raw = node_raw_from_this(this, context);
-    let classes = raw
-        .and_then(|raw| Host::from_context(context).and_then(|host| attr_of(raw, "class", &host)))
-        .unwrap_or_default();
-    let values: Vec<JsValue> = classes
-        .split_ascii_whitespace()
-        .map(|name| JsValue::from(JsString::from(name)))
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    Ok(build_class_list_object(raw, context)?.into())
+}
+
+fn build_class_list_object(raw: u32, context: &mut Context) -> JsResult<JsObject> {
+    let object = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(class_list_add),
+            js_string!("add"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(class_list_remove),
+            js_string!("remove"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(class_list_toggle),
+            js_string!("toggle"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(class_list_contains),
+            js_string!("contains"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(class_list_item),
+            js_string!("item"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(class_list_replace),
+            js_string!("replace"),
+            2,
+        )
+        .build();
+    set_node_marker(&object, raw, context)?;
+    define_accessor(&object, "length", class_list_length_get, None, context)?;
+    Ok(object)
+}
+
+fn class_tokens(raw: u32, context: &mut Context) -> Vec<String> {
+    Host::from_context(context)
+        .and_then(|host| attr_of(raw, "class", &host))
+        .map(|class| {
+            class
+                .split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_class_tokens(raw: u32, tokens: &[String], context: &mut Context) {
+    if let Some(host) = Host::from_context(context) {
+        set_attr_of(raw, "class", &tokens.join(" "), &host);
+    }
+}
+
+fn class_list_add(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let mut tokens = class_tokens(raw, context);
+    let mut changed = false;
+    for index in 0..args.len() {
+        for token in arg_string(args, index, context)
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        {
+            if !tokens.contains(&token) {
+                tokens.push(token);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        write_class_tokens(raw, &tokens, context);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn class_list_remove(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let remove: Vec<String> = (0..args.len())
+        .filter_map(|index| arg_string(args, index, context))
+        .flat_map(|value| {
+            value
+                .split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
         .collect();
-    Ok(JsArray::from_iter(values, context).into())
+    let before = class_tokens(raw, context);
+    let tokens: Vec<String> = before
+        .iter()
+        .filter(|token| !remove.contains(token))
+        .cloned()
+        .collect();
+    if tokens.len() != before.len() {
+        write_class_tokens(raw, &tokens, context);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn class_list_toggle(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(false));
+    };
+    let Some(token) = arg_string(args, 0, context) else {
+        return Ok(JsValue::from(false));
+    };
+    let mut tokens = class_tokens(raw, context);
+    let present = tokens.contains(&token);
+    let add = match args.get(1) {
+        Some(value) if !value.is_null_or_undefined() => value.to_boolean(),
+        _ => !present,
+    };
+    if add && !present {
+        tokens.push(token);
+        write_class_tokens(raw, &tokens, context);
+    } else if !add && present {
+        tokens.retain(|item| item != &token);
+        write_class_tokens(raw, &tokens, context);
+    }
+    Ok(JsValue::from(add))
+}
+
+fn class_list_contains(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(false));
+    };
+    let token = arg_string(args, 0, context).unwrap_or_default();
+    Ok(JsValue::from(class_tokens(raw, context).contains(&token)))
+}
+
+fn class_list_item(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let index = args
+        .first()
+        .and_then(|value| value.to_number(context).ok())
+        .unwrap_or(0.0);
+    if index < 0.0 || !index.is_finite() {
+        return Ok(JsValue::null());
+    }
+    let tokens = class_tokens(raw, context);
+    Ok(tokens
+        .get(index as usize)
+        .map(|token| JsValue::from(JsString::from(token.as_str())))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn class_list_replace(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(false));
+    };
+    let Some(old) = arg_string(args, 0, context) else {
+        return Ok(JsValue::from(false));
+    };
+    let Some(new) = arg_string(args, 1, context) else {
+        return Ok(JsValue::from(false));
+    };
+    let mut tokens = class_tokens(raw, context);
+    let Some(position) = tokens.iter().position(|token| token == &old) else {
+        return Ok(JsValue::from(false));
+    };
+    if tokens.contains(&new) {
+        tokens.remove(position);
+    } else {
+        tokens[position] = new;
+    }
+    write_class_tokens(raw, &tokens, context);
+    Ok(JsValue::from(true))
+}
+
+fn class_list_length_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let count = node_raw_from_this(this, context)
+        .map(|raw| class_tokens(raw, context).len())
+        .unwrap_or(0);
+    Ok(JsValue::from(count as f64))
+}
+
+fn build_storage_object(context: &mut Context, kind: &str) -> JsResult<JsObject> {
+    let object = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(storage_get_item),
+            js_string!("getItem"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(storage_set_item),
+            js_string!("setItem"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(storage_remove_item),
+            js_string!("removeItem"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(storage_clear),
+            js_string!("clear"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(storage_key),
+            js_string!("key"),
+            1,
+        )
+        .build();
+    object.define_property_or_throw(
+        js_string!("__apricus_storage"),
+        PropertyDescriptor::builder()
+            .value(JsString::from(kind))
+            .writable(false)
+            .enumerable(false)
+            .configurable(false)
+            .build(),
+        context,
+    )?;
+    define_accessor(&object, "length", storage_length_get, None, context)?;
+    Ok(object)
+}
+
+fn storage_kind(this: &JsValue, context: &mut Context) -> Option<String> {
+    let object = this.as_object()?;
+    let value = object
+        .get(js_string!("__apricus_storage"), context)
+        .ok()?;
+    value.as_string().map(|text| text.to_std_string_escaped())
+}
+
+fn storage_map(host: &Host, kind: &str) -> Rc<RefCell<HashMap<String, String>>> {
+    if kind == "session" {
+        Rc::clone(&host.session_storage)
+    } else {
+        Rc::clone(&host.local_storage)
+    }
+}
+
+fn storage_get_item(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(kind) = storage_kind(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(key) = arg_string(args, 0, context) else {
+        return Ok(JsValue::null());
+    };
+    let value = storage_map(&host, &kind).borrow().get(&key).cloned();
+    Ok(value
+        .map(|item| JsValue::from(JsString::from(item.as_str())))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn storage_set_item(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(kind) = storage_kind(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(key) = arg_string(args, 0, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let value = arg_string(args, 1, context).unwrap_or_default();
+    storage_map(&host, &kind).borrow_mut().insert(key, value);
+    Ok(JsValue::undefined())
+}
+
+fn storage_remove_item(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(kind) = storage_kind(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    if let Some(key) = arg_string(args, 0, context) {
+        storage_map(&host, &kind).borrow_mut().remove(&key);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn storage_clear(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if let (Some(kind), Some(host)) = (storage_kind(this, context), Host::from_context(context)) {
+        storage_map(&host, &kind).borrow_mut().clear();
+    }
+    Ok(JsValue::undefined())
+}
+
+fn storage_key(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(kind) = storage_kind(this, context) else {
+        return Ok(JsValue::null());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::null());
+    };
+    let index = args
+        .first()
+        .and_then(|value| value.to_number(context).ok())
+        .unwrap_or(-1.0);
+    if index < 0.0 || !index.is_finite() {
+        return Ok(JsValue::null());
+    }
+    let map = storage_map(&host, &kind);
+    let mut keys: Vec<String> = map.borrow().keys().cloned().collect();
+    keys.sort();
+    Ok(keys
+        .get(index as usize)
+        .map(|key| JsValue::from(JsString::from(key.as_str())))
+        .unwrap_or_else(JsValue::null))
+}
+
+fn storage_length_get(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let count = match (storage_kind(this, context), Host::from_context(context)) {
+        (Some(kind), Some(host)) => storage_map(&host, &kind).borrow().len(),
+        _ => 0,
+    };
+    Ok(JsValue::from(count as f64))
+}
+
+fn window_inner_width_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let width = Host::from_context(context)
+        .map(|host| host.viewport.get().width)
+        .unwrap_or(0.0);
+    Ok(JsValue::from(width))
+}
+
+fn window_inner_height_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let height = Host::from_context(context)
+        .map(|host| host.viewport.get().height)
+        .unwrap_or(0.0);
+    Ok(JsValue::from(height))
+}
+
+fn window_dpr_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    _context: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from(1.0))
+}
+
+fn document_cookie_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let value = Host::from_context(context)
+        .map(|host| host.cookie.borrow().clone())
+        .unwrap_or_default();
+    Ok(JsValue::from(JsString::from(value.as_str())))
+}
+
+fn document_cookie_set(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(raw) = arg_string(args, 0, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let pair = raw.split(';').next().unwrap_or("").trim();
+    if pair.is_empty() {
+        return Ok(JsValue::undefined());
+    }
+    let name = pair.split('=').next().unwrap_or("").trim();
+    let mut cookie = host.cookie.borrow_mut();
+    let kept: Vec<&str> = cookie
+        .split(';')
+        .map(str::trim)
+        .filter(|item| {
+            !item.is_empty() && item.split('=').next().unwrap_or("").trim() != name
+        })
+        .collect();
+    *cookie = if kept.is_empty() {
+        pair.to_owned()
+    } else {
+        format!("{}; {}", kept.join("; "), pair)
+    };
+    Ok(JsValue::undefined())
+}
+
+fn selector_matches(raw: u32, selector: &str, host: &Host) -> bool {
+    let Ok(list) = SelectorList::parse(selector) else {
+        return false;
+    };
+    let document = host.document.borrow();
+    let node = NodeId(raw);
+    document.contains(node)
+        && document.element(node).is_some()
+        && list.matches(&document, node)
+}
+
+fn element_matches(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (Some(raw), Some(selector), Some(host)) = (
+        node_raw_from_this(this, context),
+        arg_string(args, 0, context),
+        Host::from_context(context),
+    ) else {
+        return Ok(JsValue::from(false));
+    };
+    Ok(JsValue::from(selector_matches(raw, &selector, &host)))
+}
+
+fn element_closest(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (Some(raw), Some(selector), Some(host)) = (
+        node_raw_from_this(this, context),
+        arg_string(args, 0, context),
+        Host::from_context(context),
+    ) else {
+        return Ok(JsValue::null());
+    };
+    let mut current = Some(NodeId(raw));
+    while let Some(node) = current {
+        if selector_matches(node.raw(), &selector, &host) {
+            return Ok(wrap_node(node, context));
+        }
+        current = {
+            let document = host.document.borrow();
+            document
+                .contains(node)
+                .then(|| document.parent(node))
+                .flatten()
+                .filter(|parent| {
+                    document
+                        .element(*parent)
+                        .is_some()
+                })
+        };
+    }
+    Ok(JsValue::null())
+}
+
+fn element_contains(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::from(false));
+    };
+    let Some(other) = args
+        .first()
+        .and_then(|value| value.as_object())
+        .and_then(|object| node_raw_from_object(&object, context))
+    else {
+        return Ok(JsValue::from(false));
+    };
+    if raw == other {
+        return Ok(JsValue::from(true));
+    }
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::from(false));
+    };
+    let document = host.document.borrow();
+    let target = NodeId(other);
+    if !document.contains(target) {
+        return Ok(JsValue::from(false));
+    }
+    let mut current = document.parent(target);
+    let owner = NodeId(raw);
+    while let Some(node) = current {
+        if node == owner {
+            return Ok(JsValue::from(true));
+        }
+        current = document.parent(node);
+    }
+    Ok(JsValue::from(false))
+}
+
+fn element_get_elements_by_class_name(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(raw) = node_raw_from_this(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(host) = Host::from_context(context) else {
+        return Ok(JsValue::undefined());
+    };
+    let names = arg_string(args, 0, context).unwrap_or_default();
+    let found = {
+        let document = host.document.borrow();
+        let root = NodeId(raw);
+        if document.contains(root) {
+            find_by_class(&document, root, &names)
+        } else {
+            Vec::new()
+        }
+    };
+    Ok(wrap_nodes(&found, context))
 }
 
 fn children_get(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

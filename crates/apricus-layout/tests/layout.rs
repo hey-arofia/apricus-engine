@@ -80,6 +80,29 @@ fn inline_table_uses_table_wrapper_variant() {
 }
 
 #[test]
+fn lays_out_table_cells_in_columns_and_equal_height_rows() {
+    let html = "<!doctype html><html><head><style>* { margin: 0; } html, body { margin: 0; } #t { width: 300px; border-collapse: collapse; } td { margin: 0; padding: 5px; border: 0; } #a { width: 100px; height: 30px; }</style></head><body><table id=t><tr><td id=a>A</td><td id=b>B</td></tr><tr><td id=c>C</td><td id=d>D</td></tr></table></body></html>";
+    let (document, tree) = layout_html(html, 800.0, 600.0);
+    let a = tree.find(element_by_id(&document, "a")).unwrap();
+    let b = tree.find(element_by_id(&document, "b")).unwrap();
+    let c = tree.find(element_by_id(&document, "c")).unwrap();
+    let d = tree.find(element_by_id(&document, "d")).unwrap();
+    assert_close(a.border_box().x, 0.0);
+    assert_close(a.border_box().width, 110.0);
+    assert_close(b.border_box().x, 110.0);
+    assert_close(b.border_box().width, 190.0);
+    assert_close(a.border_box().y, 0.0);
+    assert_close(b.border_box().y, 0.0);
+    assert_close(a.border_box().height, 40.0);
+    assert_close(b.border_box().height, 40.0);
+    assert_close(c.border_box().x, 0.0);
+    assert_close(c.border_box().width, 150.0);
+    assert_close(c.border_box().y, 40.0);
+    assert_close(d.border_box().x, 150.0);
+    assert_close(d.border_box().y, 40.0);
+}
+
+#[test]
 fn nested_box_geometry_respects_content_box_and_border_box_sizing() {
     let html = "<!doctype html><html><head><style>* { margin: 0; } html, body { margin: 0; padding: 0; border: 0; } #outer { width: 400px; height: 300px; padding: 20px; border: 10px solid black; box-sizing: content-box; } #inner { width: 100px; height: 50px; padding: 5px; border: 2px solid black; box-sizing: border-box; }</style></head><body><div id=outer><div id=inner></div></div></body></html>";
     let (document, tree) = layout_html(html, 800.0, 600.0);

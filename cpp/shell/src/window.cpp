@@ -170,6 +170,9 @@ int run_window(const WindowOptions& options) {
             case SDL_KEYDOWN:
                 if (event.key.keysym.sym == SDLK_ESCAPE && event.key.repeat == 0) {
                     running = false;
+                } else if (event.key.repeat == 0) {
+                    page->page_key(SDL_GetKeyName(event.key.keysym.sym));
+                    document_dirty = true;
                 }
                 break;
             case SDL_WINDOWEVENT:
