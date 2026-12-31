@@ -1,4 +1,4 @@
-# Apricus Engine v1.0.0
+# Apricus Engine v1.1.0
 
 Apricus Engine is an embeddable browser engine written in Rust and C++20. It combines a cache-friendly arena DOM, a WHATWG HTML5 tokenizer and tree builder, a CSS parser with selector matching, cascade, and computed styles, a layout engine with formatting trees and box model geometry, an embedded JavaScript engine with DOM bindings, a Cairo-based software renderer, and a small SDL2 preview shell behind a `cxx` FFI boundary.
 
@@ -6,7 +6,7 @@ The DOM, HTML parsing, CSS style computation, layout engine, scripting, and soft
 
 ## Status and Limits
 
-Apricus Engine 1.0.0 is a general-purpose embedded browser engine for browser projects. The shell and FFI load local files and `http://` or `https://` resources with TLS, and the `Page` API supports live scripts, clicks, keyboard events, resizing, scrolling, and evaluation.
+Apricus Engine 1.1.0 is a general-purpose embedded browser engine for browser projects. The shell and FFI load local files and `http://` or `https://` resources with TLS, and the `Page` API supports live scripts, clicks, keyboard events, resizing, scrolling, and evaluation.
 
 It does not match Chromium or Gecko. Layout supports block, inline, flexbox, table cells in rows, replaced elements, forms, lists, relative positioning, and basic absolute and fixed positioning. Table column widths are resolved per row, so columns in different rows can differ in width. Floats, CSS grid, animations, web fonts, `fetch`, canvas, and iframes are not implemented. HTML forms do not submit over the network. DOM events do not bubble and there is no origin or sandbox policy. Some modern sites will render differently or fail scripts that use unimplemented APIs.
 
